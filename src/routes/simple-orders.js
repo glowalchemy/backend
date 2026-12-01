@@ -188,38 +188,27 @@ router.post('/cod', async (req, res) => {
       statusTimestamps: { new: nowIso },
     });
 
-    // Create Shiprocket shipment immediately for COD orders
-    try {
+    // Create Shiprocket shipment for COD orders only when automatic
+    // fulfillment is enabled (SHIPROCKET_AUTO_CREATE_SHIPMENT=true).
+    // Default is manual mode: an admin creates the shipment explicitly.
+    const { isAutoShipmentCreationEnabled } = require('../services/shiprocket.service');
+    if (isAutoShipmentCreationEnabled()) try {
       const { Order } = require('../models/order');
-      const { Shipment } = require('../models/shipment');
-      const { createShipmentForOrder } = require('../services/shiprocket.service');
+      const { ensureShipmentForOrder } = require('../services/shipmentLifecycle');
 
       const insertedOrder = await Order.findById(insert.insertedId);
       if (insertedOrder) {
-        const shiprocketResult = await createShipmentForOrder(insertedOrder, { paymentMethod: 'COD' });
-
-        await Shipment.create({
-          order: insertedOrder._id,
-          shiprocketOrderId: String(shiprocketResult?.order_id || ''),
-          shiprocketShipmentId: String(shiprocketResult?.shipment_id || ''),
-          courierId: Number(shiprocketResult?.courier_id || 0) || 0,
-          awbNumber: String(shiprocketResult?.awb_code || ''),
-          courierName: String(shiprocketResult?.courier_name || ''),
-          status: 'new',
-          trackingUrl: shiprocketResult?.tracking_url || '',
-          estimatedDelivery: shiprocketResult?.estimated_delivery_days
-            ? new Date(Date.now() + Number(shiprocketResult.estimated_delivery_days) * 24 * 60 * 60 * 1000)
-            : null,
-          eventHistory: [{ status: 'new', at: new Date(), raw: shiprocketResult }],
-        });
+        const result = await ensureShipmentForOrder(insertedOrder, { paymentMethod: 'COD' });
+        if (!result.ok) {
+          throw result.error || new Error('Shiprocket shipment creation failed');
+        }
       }
     } catch (e) {
       console.error('[SHIPROCKET ERROR] COD shipment creation failed:', {
         message: e?.message,
+        code: e?.code,
         raw: e?.raw,
-        status: e?.response?.status,
-        statusText: e?.response?.statusText,
-        data: e?.response?.data,
+        status: e?.statusCode,
         orderId: String(insert.insertedId),
         orderNumber,
         env: {
@@ -228,7 +217,7 @@ router.post('/cod', async (req, res) => {
           pickupLocation: process.env.SHIPROCKET_PICKUP_LOCATION,
         }
       });
-      // Mark order as processing (don't show failed status to user) and schedule retry
+      // Mark order as processing (don't show failed status to user)
       try {
         const { Order } = require('../models/order');
         await Order.updateOne(
@@ -240,20 +229,6 @@ router.post('/cod', async (req, res) => {
             },
           }
         );
-        const { Shipment } = require('../models/shipment');
-        await Shipment.create({
-          order: insert.insertedId,
-          shiprocketOrderId: '',
-          shiprocketShipmentId: '',
-          courierId: 0,
-          awbNumber: '',
-          courierName: '',
-          status: 'failed',
-          lastError: e.message,
-          nextRetryAfter: new Date(Date.now() + 30 * 1000), // 30 seconds
-          retryCount: 1,
-          eventHistory: [{ status: 'failed', at: new Date(), raw: { error: e.message, details: e?.raw } }],
-        });
       } catch (e2) {
         console.error('Failed to record Shiprocket COD failure:', e2);
       }

@@ -1,145 +1,99 @@
 /**
  * shiprocketApi.js — Thin facade over shiprocket.service.js
  *
- * This file exists for backward compatibility with routes that import from it
- * (shiprocketSync.js, shiprocketData.js). All token management, retry logic,
- * and Shiprocket API calls are handled by shiprocket.service.js to avoid
- * duplicate token caching and inconsistent behavior.
+ * Backward-compatible helpers for routes that need tracking/status sync.
+ * All token management, retry logic, and Shiprocket API calls are handled by
+ * shiprocket.service.js to avoid duplicate token caching.
  */
 
 const {
   getShiprocketToken: _getToken,
   shiprocketRequest,
   getShiprocketOrderDetails,
+  getShiprocketOrders: _getOrders,
+  trackByAwb,
+  trackByShipment,
+  extractAwbInfo,
   invalidateToken,
 } = require('./shiprocket.service');
-
-const SHIPROCKET_BASE_URL = 'https://apiv2.shiprocket.in/v1/external';
+const { normalizeShiprocketStatus } = require('./shiprocketStatus');
 
 // Re-export getShiprocketToken as getValidShiprocketToken for backward compat
 async function getValidShiprocketToken() {
   return _getToken();
 }
 
-// Re-export the same as getShiprocketToken (alias)
 async function getShiprocketToken() {
   return _getToken();
 }
 
 // Get order status from Shiprocket API using shipment ID
 async function getShiprocketOrderStatus(shipmentId) {
-  const url = `${SHIPROCKET_BASE_URL}/courier/track/shipment/${shipmentId}`;
-  const res = await shiprocketRequest({ method: 'GET', url });
-  return res.data;
+  const data = await trackByShipment(shipmentId);
+  return data;
 }
 
 // Get all orders from Shiprocket
 async function getShiprocketOrders(page = 0, limit = 100) {
-  const url = `${SHIPROCKET_BASE_URL}/orders?page=${page}&limit=${limit}`;
-  const res = await shiprocketRequest({ method: 'GET', url });
-  return res.data;
+  return _getOrders(page, limit);
 }
 
-// Sync order status from Shiprocket API using AWB with retry mechanism
+/**
+ * Sync order status from Shiprocket API using AWB with retry mechanism.
+ * Returns { status, adminStatus, trackingData, lastUpdated } or null.
+ */
 async function syncOrderFromShiprocket(awbNumber, retryCount = 0) {
   const maxRetries = 3;
   const baseDelay = 1000;
 
   try {
-    const url = `${SHIPROCKET_BASE_URL}/courier/track/awb/${awbNumber}`;
-    const response = await shiprocketRequest({
-      method: 'GET',
-      url,
-      timeout: 10000,
-    });
+    const data = await trackByAwb(awbNumber);
 
-    const data = response.data;
-    console.log(`[Shiprocket API] Raw response for AWB ${awbNumber}:`, JSON.stringify(data, null, 2));
-
-    // Get status from correct field - shipment_track[0].current_status
-    let originalStatus = '';
+    // Prefer the canonical label fields; fall back through the documented
+    // response shapes (tracking_data.shipment_track[0].current_status, then
+    // top-level status fields).
+    let rawStatus = '';
     try {
-      const trackData = data.tracking_data?.shipment_track?.[0];
-      if (trackData?.current_status) {
-        originalStatus = String(trackData.current_status).trim();
-        console.log(`[Shiprocket API] Using correct field - current_status: "${originalStatus}"`);
-      } else {
-        originalStatus = String(data.status || '').trim();
-        console.log(`[Shiprocket API] Using fallback field - status: "${originalStatus}"`);
-      }
+      const trackData = data?.tracking_data?.shipment_track?.[0];
+      rawStatus = String(trackData?.current_status || '').trim();
     } catch (_e) {
-      originalStatus = String(data.status || '').trim();
-      console.log(`[Shiprocket API] Error accessing tracking_data, using fallback status`);
+      rawStatus = '';
+    }
+    if (!rawStatus) {
+      rawStatus = String(
+        data?.shipment_status
+        || data?.current_status
+        || data?.status
+        || data?.tracking_data?.shipment_status
+        || '',
+      ).trim();
     }
 
-    // Get sr-status-label from latest activity for admin display
+    // sr-status-label of the latest scan activity is the best admin-facing label.
     let adminStatus = '';
     try {
-      const activities = data.tracking_data?.shipment_track_activities;
-      if (activities && activities.length > 0) {
-        const latestActivity = activities[0];
-        adminStatus = latestActivity['sr-status-label'] || originalStatus;
-        console.log(`[Shiprocket API] Using sr-status-label for admin: "${adminStatus}"`);
+      const activities = data?.tracking_data?.shipment_track_activities;
+      if (Array.isArray(activities) && activities.length > 0) {
+        adminStatus = String(activities[0]?.['sr-status-label'] || '').trim();
       }
     } catch (_e) {
-      adminStatus = originalStatus;
-      console.log(`[Shiprocket API] Error accessing activities, using current_status`);
+      adminStatus = '';
     }
+    if (!adminStatus) adminStatus = rawStatus;
 
-    // Normalize status — comprehensive mapping
-    const statusMap = {
-      'NEW': 'new',
-      'PICKED_UP': 'processing',
-      'IN_TRANSIT': 'shipped',
-      'OUT_FOR_DELIVERY': 'shipped',
-      'DELIVERED': 'delivered',
-      'CANCELLED': 'cancelled',
-      'RETURNED': 'returned',
-      'RTO': 'cancelled',
-      'DEL': 'delivered',
-      'DELIVERED': 'delivered',
-      'DLV': 'delivered',
-      'D': 'delivered',
-      'DISPATCHED': 'shipped',
-      'SHIPPED': 'shipped',
-      'ON_THE_WAY': 'shipped',
-      'OUT_FOR_DEL': 'shipped',
-      'OFD': 'shipped',
-      'PROCESSING': 'processing',
-      'PACKED': 'processing',
-      'READY_TO_SHIP': 'processing',
-      'ORDER_PLACED': 'new',
-      'ORDER_CONFIRMED': 'processing',
-      'CANCEL': 'cancelled',
-      'CANCELED': 'cancelled',
-      'REJECTED': 'cancelled',
-      'RETURN': 'returned',
-      'RETURN_REQUESTED': 'returned',
-      'RETURN_INITIATED': 'returned',
-    };
-
-    const normalizedStatus = originalStatus.toUpperCase().trim();
-    const currentStatus = statusMap[normalizedStatus] || 'processing';
-
-    console.log(`[Shiprocket API] Status mapping for AWB ${awbNumber}:`);
-    console.log(`  - Original: "${originalStatus}"`);
-    console.log(`  - Normalized: "${normalizedStatus}"`);
-    console.log(`  - Mapped to: "${currentStatus}"`);
-
-    if (originalStatus.toLowerCase().includes('deliver') ||
-        normalizedStatus.includes('DELIVER') ||
-        normalizedStatus.includes('DLV')) {
-      console.log(`[Shiprocket API] Detected delivered status - forcing to 'delivered'`);
+    const normalized = normalizeShiprocketStatus(rawStatus);
+    if (!normalized) {
+      console.warn(`[Shiprocket API] Unknown status "${rawStatus}" for AWB ${awbNumber} — skipping`);
       return {
-        status: 'delivered',
-        adminStatus: adminStatus || 'DELIVERED',
+        status: null,
+        adminStatus,
         trackingData: data,
         lastUpdated: new Date(),
       };
     }
 
     return {
-      status: currentStatus,
+      status: normalized,
       adminStatus,
       trackingData: data,
       lastUpdated: new Date(),
@@ -147,8 +101,11 @@ async function syncOrderFromShiprocket(awbNumber, retryCount = 0) {
   } catch (error) {
     console.error(`[Shiprocket] Sync failed for AWB ${awbNumber}:`, error.response?.data || error.message);
 
-    // Retry logic with exponential backoff
-    if (retryCount < maxRetries) {
+    const status = error?.response?.status;
+    const retryable = status === 429 || (status >= 500 && status < 600) || error.code === 'ECONNABORTED' || error.code === 'ECONNRESET' || error.code === 'ETIMEDOUT';
+
+    // Retry logic with exponential backoff (retryable errors only)
+    if (retryable && retryCount < maxRetries) {
       const delay = baseDelay * Math.pow(2, retryCount);
       console.log(`[Shiprocket] Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
       await new Promise((resolve) => setTimeout(resolve, delay));
@@ -160,10 +117,58 @@ async function syncOrderFromShiprocket(awbNumber, retryCount = 0) {
   }
 }
 
+/**
+ * Sync status for a shipment that may only have a Shiprocket order/shipment id
+ * (no AWB yet). Uses orders/show and falls back to shipment tracking.
+ */
+async function syncShipmentByShiprocketId({ awbNumber, shiprocketOrderId, shiprocketShipmentId }) {
+  if (awbNumber) {
+    const byAwb = await syncOrderFromShiprocket(awbNumber);
+    if (byAwb) return byAwb;
+  }
+  if (shiprocketOrderId) {
+    try {
+      const details = await getShiprocketOrderDetails(shiprocketOrderId);
+      const info = extractAwbInfo(details);
+      const orderData = details?.data || details || {};
+      const rawStatus = String(orderData.status || orderData.shipment_status || orderData.order_status || '').trim();
+      const normalized = normalizeShiprocketStatus(rawStatus);
+      return {
+        status: normalized,
+        adminStatus: rawStatus,
+        trackingData: details,
+        awbDiscovered: info.awbNumber || null,
+        lastUpdated: new Date(),
+      };
+    } catch (e) {
+      console.error('[Shiprocket] Order-details sync failed:', e?.response?.data || e.message);
+    }
+  }
+  if (shiprocketShipmentId) {
+    try {
+      const data = await trackByShipment(shiprocketShipmentId);
+      const trackData = data?.tracking_data?.shipment_track?.[0];
+      const rawStatus = String(trackData?.current_status || data?.status || '').trim();
+      const normalized = normalizeShiprocketStatus(rawStatus);
+      return {
+        status: normalized,
+        adminStatus: rawStatus,
+        trackingData: data,
+        lastUpdated: new Date(),
+      };
+    } catch (e) {
+      console.error('[Shiprocket] Shipment tracking sync failed:', e?.response?.data || e.message);
+    }
+  }
+  return null;
+}
+
 module.exports = {
   getShiprocketToken,
   getValidShiprocketToken,
   getShiprocketOrderStatus,
   getShiprocketOrders,
   syncOrderFromShiprocket,
+  syncShipmentByShiprocketId,
+  invalidateToken,
 };

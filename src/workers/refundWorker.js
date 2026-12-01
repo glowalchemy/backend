@@ -45,13 +45,47 @@ async function processDueRefunds() {
           throw new Error(e.message || 'Invalid payment transition');
         }
 
-        const refundResult = await initiatePhonePeRefund({
-          payment,
-          amount: Number(payment.amount),
-          reason: 'Auto refund after admin approval',
-        });
+        // Refund only the remaining (non-refunded) balance.
+        const alreadyRefunded = Number(payment.metadata?.refundedAmount ?? 0) || 0;
+        const remaining = Math.round((Number(payment.amount ?? 0) - alreadyRefunded) * 100) / 100;
+        if (remaining <= 0) {
+          throw new Error('Payment already fully refunded');
+        }
+
+        // Atomic claim to prevent concurrent duplicate refunds.
+        const claimStaleMs = 10 * 60 * 1000;
+        const staleBefore = new Date(Date.now() - claimStaleMs).toISOString();
+        const claimed = await Payment.findOneAndUpdate(
+          {
+            _id: payment._id,
+            status: 'completed',
+            $or: [
+              { refundClaimAt: { $exists: false } },
+              { refundClaimAt: null },
+              { refundClaimAt: { $lt: staleBefore } },
+            ],
+          },
+          { $set: { refundClaimAt: new Date().toISOString() } },
+          { new: true },
+        );
+        if (!claimed) {
+          throw new Error('A refund is already in progress for this payment');
+        }
+
+        let refundResult;
+        try {
+          refundResult = await initiatePhonePeRefund({
+            payment,
+            amount: remaining,
+            reason: 'Auto refund after admin approval',
+          });
+        } catch (e) {
+          await Payment.updateOne({ _id: payment._id }, { $unset: { refundClaimAt: '' } });
+          throw e;
+        }
 
         const nowIso = new Date().toISOString();
+        const newRefundedTotal = Math.round((alreadyRefunded + remaining) * 100) / 100;
 
         await Payment.updateOne(
           { _id: payment._id },
@@ -60,7 +94,9 @@ async function processDueRefunds() {
               status: 'refunded',
               refundedAtIso: nowIso,
               updatedAt: new Date(),
+              'metadata.refundedAmount': newRefundedTotal,
             },
+            $unset: { refundClaimAt: '' },
             $push: {
               eventHistory: {
                 provider: 'phonepe',

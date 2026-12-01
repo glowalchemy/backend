@@ -9,8 +9,8 @@ const PAYMENT_TRANSITIONS = {
 
 // Order status transitions (allowed)
 const ORDER_TRANSITIONS = {
-  new: ['processing', 'cancelled'],
-  processing: ['paid', 'cancelled'],
+  new: ['processing', 'paid', 'shipped', 'cancelled'],
+  processing: ['paid', 'shipped', 'cancelled'],
   paid: ['shipped', 'cancelled'],
   paid_but_shipment_failed: ['paid', 'shipped', 'cancelled'],
   shipped: ['delivered', 'cancelled'],
@@ -21,12 +21,16 @@ const ORDER_TRANSITIONS = {
 
 // Shipment status transitions (allowed)
 const SHIPMENT_TRANSITIONS = {
-  new: ['processing', 'cancelled'],
-  processing: ['shipped', 'cancelled'],
-  shipped: ['delivered', 'cancelled'],
-  delivered: [], // terminal
+  creating: ['new', 'failed', 'cancelled'],
+  new: ['processing', 'shipped', 'delivered', 'cancelled', 'failed'],
+  processing: ['shipped', 'delivered', 'cancelled', 'failed'],
+  shipped: ['delivered', 'cancelled', 'returned', 'return_initiated'],
+  delivered: ['return_initiated'], // post-delivery returns only
+  return_initiated: ['return_in_transit', 'returned', 'cancelled'],
+  return_in_transit: ['returned', 'cancelled'],
   cancelled: [], // terminal
   returned: [], // terminal
+  failed: ['new', 'cancelled'],
 };
 
 function isValidTransition(type, from, to) {

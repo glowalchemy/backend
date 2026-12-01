@@ -36,70 +36,60 @@ function verifyPhonePeBasicAuth(req) {
   return { ok: true };
 }
 
-// Shiprocket webhook signature verification
-function verifyShiprocketSignature({ rawBody, signature, secret, apiKey }) {
-  // 1) Preferred: HMAC signature verification (x-shiprocket-signature)
-  if (secret && signature) {
-    const expectedSignature = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
-    const expectedBuf = Buffer.from(expectedSignature, 'hex');
-    const gotBuf = Buffer.from(String(signature || ''), 'hex');
-    // timingSafeEqual requires equal-length buffers; differenLength ⇒ reject
-    if (expectedBuf.length !== gotBuf.length) {
-      console.error('Shiprocket signature length mismatch');
-      return { ok: false, reason: 'Signature mismatch' };
-    }
-    const isValid = crypto.timingSafeEqual(expectedBuf, gotBuf);
-    if (!isValid) {
-      console.error('Shiprocket signature mismatch:', { expected: expectedSignature, got: signature });
-    }
-    return { ok: isValid, reason: isValid ? null : 'Signature mismatch' };
-  }
-
-  // 2) Fallback: Shiprocket dashboard "Token" header verification (x-api-key)
+// Shiprocket webhook authentication — the official mechanism is the shared
+// token configured in the Shiprocket dashboard and sent as the `x-api-key`
+// header. There is NO HMAC signature in the official spec, so
+// SHIPROCKET_WEBHOOK_TOKEN is the single source of truth. Comparison is
+// timing-safe; missing/invalid/outdated tokens are rejected before any
+// database access.
+function verifyShiprocketSignature({ apiKey }) {
   const expectedToken = String(process.env.SHIPROCKET_WEBHOOK_TOKEN || '').trim();
-  if (expectedToken) {
-    if (!apiKey) return { ok: false, reason: 'Missing x-api-key header' };
-    const expectedBuf = Buffer.from(String(expectedToken));
-    const gotBuf = Buffer.from(String(apiKey));
-    if (expectedBuf.length !== gotBuf.length) {
-      return { ok: false, reason: 'Invalid x-api-key token' };
-    }
-    const ok = crypto.timingSafeEqual(expectedBuf, gotBuf);
-    return { ok, reason: ok ? null : 'Invalid x-api-key token' };
+  if (!expectedToken) {
+    return { ok: false, reason: 'SHIPROCKET_WEBHOOK_TOKEN is not configured' };
   }
-
-  // If neither mechanism is configured, reject.
-  if (!secret) {
-    return { ok: false, reason: 'Missing SHIPROCKET_WEBHOOK_SECRET (HMAC) and SHIPROCKET_WEBHOOK_TOKEN (x-api-key)' };
+  if (!apiKey) return { ok: false, reason: 'Missing x-api-key header' };
+  const expectedBuf = Buffer.from(expectedToken);
+  const gotBuf = Buffer.from(String(apiKey));
+  if (expectedBuf.length !== gotBuf.length) {
+    return { ok: false, reason: 'Invalid x-api-key token' };
   }
-  return { ok: false, reason: 'Missing X-Shiprocket-Signature header' };
+  const ok = crypto.timingSafeEqual(expectedBuf, gotBuf);
+  return { ok, reason: ok ? null : 'Invalid x-api-key token' };
 }
 
-// Idempotency: reject duplicate events using event_id
+// Idempotency: reject duplicate events using event_id.
+// Atomic claim via findOneAndUpdate — concurrent duplicate deliveries cannot
+// both pass (the filter is re-evaluated under the document lock).
 async function ensureIdempotency({ db, collection, eventId, orderId }) {
   if (!eventId) return { ok: true };
-  const existing = await db.collection(collection).findOne({
-    'webhookEvents.eventId': eventId,
-  });
-  if (existing) {
-    return { ok: false, reason: 'Duplicate event', duplicate: true };
-  }
-  // Mark this event to prevent duplicates
-  await db.collection(collection).updateOne(
-    { _id: orderId },
-    { $push: { 'webhookEvents': { eventId, receivedAt: new Date() } } },
-    { upsert: true }
+  const claim = await db.collection(collection).findOneAndUpdate(
+    { _id: orderId, 'webhookEvents.eventId': { $ne: eventId } },
+    {
+      $push: {
+        webhookEvents: {
+          $each: [{ eventId, receivedAt: new Date() }],
+          $slice: -200,
+        },
+      },
+    },
   );
-  return { ok: true };
+  if (claim && claim.value) return { ok: true };
+  // Claim failed: either the event was already recorded (duplicate) or the
+  // document does not exist.
+  const exists = await db.collection(collection).findOne({ _id: orderId }, { projection: { _id: 1 } });
+  if (!exists) return { ok: true };
+  return { ok: false, reason: 'Duplicate event', duplicate: true };
 }
 
-// Log failed verification attempts
+// Log failed verification attempts — never log payload contents
+// (webhook bodies contain customer PII) or credential material.
 function logWebhookFailure(provider, reason, ip, body) {
   console.error(`[WEBHOOK-${provider}] Verification failed:`, {
     reason,
     ip,
     timestamp: new Date().toISOString(),
-    body: typeof body === 'object' ? JSON.stringify(body) : body,
+    payloadKeys: body && typeof body === 'object' ? Object.keys(body).slice(0, 20) : [],
+    payloadBytes: body ? String(JSON.stringify(body)).length : 0,
   });
 }
 

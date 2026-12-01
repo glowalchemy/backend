@@ -44,6 +44,8 @@ const aiRouter = require('./src/routes/aiRoutes');
 const notificationsRouter = require('./src/routes/notifications');
 const shiprocketDataRouter = require('./src/routes/shiprocketData');
 const shiprocketSyncRouter = require('./src/routes/shiprocketSync');
+const adminShippingRouter = require('./src/routes/admin-shipping');
+const shippingRouter = require('./src/routes/shipping');
 const feedRouter = require('./src/routes/feed');
 const searchRouter = require('./src/routes/search');
 const metaCapiRouter = require('./src/routes/metaCapiSdk.routes');
@@ -54,17 +56,69 @@ const adminEventLogsRouter = require('./src/routes/admin-event-logs');
 // Initialize scheduled services
 require('./src/services/shiprocketSync');
 
+// Sandbox mode requires a dedicated MongoDB connection
+// (SHIPROCKET_SANDBOX_MONGODB_URI) — never the production MONGODB_URI.
+const {
+  getShiprocketEnv,
+  getSandboxMongoUri,
+  assertSandboxDbIsolation,
+} = require('./src/services/shiprocket.service');
+const isShiprocketSandboxMode = getShiprocketEnv() === 'sandbox';
+const sandboxMongoUri = isShiprocketSandboxMode ? getSandboxMongoUri() : '';
+
+// PhonePe sandbox/UAT on a production runtime must also use a dedicated
+// non-production database — sandbox payments must never write to prod data.
+const {
+  getPhonePeSdkEnv: _getPhonePeSdkEnvForDb,
+  isPhonePeSandboxExplicit: _isPhonePeSandboxExplicit,
+} = require('./src/services/phonepe.service');
+const { Env: _PhonePeEnv } = require('pg-sdk-node');
+const isPhonePeSandboxMode =
+  _isPhonePeSandboxExplicit() &&
+  _getPhonePeSdkEnvForDb() === _PhonePeEnv.SANDBOX &&
+  String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+const phonePeSandboxMongoUri = isPhonePeSandboxMode
+  ? String(process.env.PHONEPE_SANDBOX_MONGODB_URI || '').trim()
+  : '';
+
+let effectiveMongoUri = isShiprocketSandboxMode ? sandboxMongoUri : config.mongoUri;
+if (!isShiprocketSandboxMode && isPhonePeSandboxMode) {
+  effectiveMongoUri = phonePeSandboxMongoUri;
+}
+
 const { AdminModel } = require('./src/models/admin');
 const { UserModel } = require('./src/models/user');
 
 // Startup validation: fail fast with a clear message instead of failing
 // later with confusing runtime errors (see #35 in the production audit).
-if (!config.mongoUri) {
+if (!effectiveMongoUri) {
   console.error(
-    '\n❌ Missing MONGODB_URI.\n' +
-      '   Create a .env file (copy from .env.example) and set MONGODB_URI.\n',
+    isShiprocketSandboxMode
+      ? '\n❌ SHIPROCKET_ENV=sandbox requires SHIPROCKET_SANDBOX_MONGODB_URI.\n' +
+          '   Sandbox mode must use a dedicated non-production database.\n'
+      : isPhonePeSandboxMode
+        ? '\n❌ PHONEPE_ENV is sandbox/UAT on a production runtime; set PHONEPE_SANDBOX_MONGODB_URI\n' +
+          '   to a dedicated non-production database, or set PHONEPE_ENV=PRODUCTION.\n'
+        : '\n❌ Missing MONGODB_URI.\n' +
+          '   Create a .env file (copy from .env.example) and set MONGODB_URI.\n',
   );
   process.exit(1);
+}
+
+// Fail-closed: a PhonePe sandbox database URI must not be the production one.
+if (isPhonePeSandboxMode) {
+  const prodUri = String(config.mongoUri || '').trim();
+  const sandboxDbName = (phonePeSandboxMongoUri.split('/').pop() || '').split('?')[0];
+  if (
+    phonePeSandboxMongoUri === prodUri ||
+    !/sandbox|test/i.test(sandboxDbName)
+  ) {
+    console.error(
+      '\n❌ PHONEPE_SANDBOX_MONGODB_URI must point to a dedicated sandbox/test database\n' +
+        '   (db name containing "sandbox" or "test") and differ from MONGODB_URI.\n',
+    );
+    process.exit(1);
+  }
 }
 
 if (!config.isJwtSecretSecure) {
@@ -267,6 +321,8 @@ app.use('/api/size-guides', sizeGuidesRouter);
 app.use('/api/notifications', notificationsRouter);
 app.use('/api/admin', shiprocketDataRouter);
 app.use('/api/admin', shiprocketSyncRouter);
+app.use('/api/admin/shipping', adminShippingRouter);
+app.use('/api/shipping', shippingRouter);
 app.use('/feed', feedRouter);
 app.use('/api/feed', feedRouter);
 app.use('/api/meta-capi', metaCapiRouter);
@@ -375,8 +431,8 @@ const startServer = (port, attempt = 0) => {
 
 startServer(BASE_PORT);
 
-const mongoUri = config.mongoUri;
-const mongoUriStandard = config.mongoUriStandard;
+const mongoUri = effectiveMongoUri;
+const mongoUriStandard = isShiprocketSandboxMode ? '' : config.mongoUriStandard;
 
 const dnsServers = String(process.env.DNS_SERVERS || '')
   .split(',')
@@ -411,6 +467,14 @@ const connectWithRetry = async () => {
     });
     isDbConnected = true;
     console.log('✅ MongoDB Atlas Connected');
+    // Sandbox mode: verify the connected database is genuinely isolated
+    // before any worker or shipment operation can run. Fail closed.
+    try {
+      assertSandboxDbIsolation();
+    } catch (e) {
+      console.error('❌', e.message);
+      process.exit(1);
+    }
   } catch (error) {
     isDbConnected = false;
     console.error('❌ MongoDB connection error:', error);
@@ -446,6 +510,19 @@ cron.schedule('*/5 * * * *', async () => {
     await retryFailedShipments();
   } catch (e) {
     console.error('Cron retry error:', e);
+  }
+});
+
+// Cron: reconcile pending PhonePe payments every 10 minutes
+cron.schedule('*/10 * * * *', async () => {
+  if (mongoose.connection.readyState !== 1) return; // DB down — skip quietly
+  try {
+    const { isPhonePeEnabled, isPhonePeConfigured } = require('./src/services/phonepe.service');
+    if (!isPhonePeEnabled() || !isPhonePeConfigured()) return;
+    const { reconcilePendingPayments } = require('./src/workers/paymentReconcileWorker');
+    await reconcilePendingPayments();
+  } catch (e) {
+    console.error('Cron payment reconcile error:', e);
   }
 });
 

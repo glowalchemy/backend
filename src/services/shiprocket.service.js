@@ -1,6 +1,9 @@
 const axios = require('axios');
+const mongoose = require('mongoose');
+const { ProductModel } = require('../models/product');
 
-const SHIPROCKET_BASE_URL = 'https://apiv2.shiprocket.in/v1/external';
+const SHIPROCKET_PROD_BASE_URL = 'https://apiv2.shiprocket.in/v1/external';
+const SHIPROCKET_VALID_ENVS = new Set(['production', 'sandbox']);
 
 let cachedToken = null;
 let tokenExpiresAt = 0;
@@ -13,15 +16,190 @@ function maskEmail(email) {
   return `${s.slice(0, 2)}***${s.slice(at)}`;
 }
 
-function getRequiredEnv(name) {
-  const val = String(process.env[name] || '').trim();
-  if (!val) throw new Error(`Missing ${name}`);
-  return val;
+/**
+ * Active Shiprocket environment. SHIPROCKET_ENV=production (default) or
+ * sandbox. Sandbox mode is forbidden when NODE_ENV=production so sandbox
+ * credentials can never run against the live deployment.
+ */
+function getShiprocketEnv() {
+  const raw = String(process.env.SHIPROCKET_ENV || 'production').trim().toLowerCase() || 'production';
+  if (!SHIPROCKET_VALID_ENVS.has(raw)) {
+    const err = new Error(`Invalid SHIPROCKET_ENV "${raw}" — must be "production" or "sandbox"`);
+    err.code = 'SHIPROCKET_BAD_ENV';
+    throw err;
+  }
+  if (raw === 'sandbox' && String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production') {
+    const err = new Error('SHIPROCKET_ENV=sandbox is forbidden when NODE_ENV=production');
+    err.code = 'SHIPROCKET_SANDBOX_IN_PROD';
+    throw err;
+  }
+  if (raw === 'sandbox' && !sandboxDbWarned) {
+    sandboxDbWarned = true;
+    console.warn(
+      '[Shiprocket] SANDBOX MODE ACTIVE — all outbound calls go to the sandbox endpoint only. ' +
+      'Ensure MONGODB_URI points at a NON-production database; sandbox shipment records are stamped environment=sandbox.',
+    );
+  }
+  return raw;
+}
+
+/**
+ * Credentials are strictly partitioned per environment — production and
+ * sandbox credentials are never mixed and there is no fallback between them.
+ */
+function getShiprocketCredentials() {
+  if (getShiprocketEnv() === 'sandbox') {
+    return {
+      email: String(process.env.SHIPROCKET_SANDBOX_EMAIL || '').trim(),
+      password: String(process.env.SHIPROCKET_SANDBOX_PASSWORD || ''),
+      env: 'sandbox',
+    };
+  }
+  return {
+    email: String(process.env.SHIPROCKET_EMAIL || '').trim(),
+    password: String(process.env.SHIPROCKET_PASSWORD || ''),
+    env: 'production',
+  };
+}
+
+let sandboxDbWarned = false;
+
+function getShiprocketBaseUrl() {
+  if (getShiprocketEnv() === 'sandbox') {
+    // Dashboard-confirmed sandbox hostname is api-sandbox.shiprocket.in, but
+    // Shiprocket instructs API testing through its built-in playground only
+    // and has NOT published/authorized an external sandbox API path. We
+    // therefore FAIL CLOSED: no verified SHIPROCKET_SANDBOX_BASE_URL means
+    // no sandbox request is ever sent — and under no circumstance do we fall
+    // back to the production host.
+    const override = String(process.env.SHIPROCKET_SANDBOX_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (!override) {
+      const err = new Error(
+        'SHIPROCKET_SANDBOX_BASE_URL is not configured. The external sandbox API endpoint is not verified/authorized — sandbox calls are disabled. Test via the Shiprocket dashboard playground or set a support-confirmed base URL.',
+      );
+      err.statusCode = 503;
+      err.code = 'SHIPROCKET_SANDBOX_ENDPOINT_UNVERIFIED';
+      throw err;
+    }
+    // Hard guard: a sandbox base URL must never resolve to production.
+    if (/apiv2\.shiprocket\.in/i.test(override)) {
+      const err = new Error('SHIPROCKET_SANDBOX_BASE_URL points at the production Shiprocket host — refused');
+      err.statusCode = 500;
+      err.code = 'SHIPROCKET_SANDBOX_IS_PROD';
+      throw err;
+    }
+    return override;
+  }
+  return SHIPROCKET_PROD_BASE_URL;
+}
+
+function isShiprocketConfigured() {
+  const { email, password } = getShiprocketCredentials();
+  return Boolean(email && password);
+}
+
+// ============ Sandbox database isolation (fail-closed) ============
+
+/**
+ * Dedicated MongoDB connection for sandbox mode. SHIPROCKET_SANDBOX_MONGODB_URI
+ * is REQUIRED when SHIPROCKET_ENV=sandbox — the sandbox backend instance
+ * connects with this URI INSTEAD of MONGODB_URI, so sandbox shipment IDs,
+ * webhook events and background jobs can never touch production records.
+ * The database user behind this URI should be a restricted user with no
+ * permissions on the production database (owner action — Atlas).
+ */
+function getSandboxMongoUri() {
+  return String(process.env.SHIPROCKET_SANDBOX_MONGODB_URI || '').trim();
+}
+
+function mongoDbNameFromUri(uri) {
+  try {
+    const s = String(uri || '').trim();
+    const m = s.match(/\/([^/?]+)(?:\?|$)/);
+    return m ? decodeURIComponent(m[1]) : '';
+  } catch (_e) {
+    return '';
+  }
+}
+
+/**
+ * Fail-closed sandbox DB isolation check. No-op outside sandbox mode.
+ * Throws SHIPROCKET_SANDBOX_DB_ISOLATION when:
+ *  - SHIPROCKET_SANDBOX_MONGODB_URI is missing or identical to MONGODB_URI
+ *  - the sandbox database name is not recognizably non-production
+ *    (must contain "sandbox" or "test" when a name is present)
+ *  - the live mongoose connection is to a different/non-sandbox database
+ */
+function assertSandboxDbIsolation() {
+  if (getShiprocketEnv() !== 'sandbox') return { ok: true };
+
+  const problems = [];
+  const sandboxUri = getSandboxMongoUri();
+  const prodUri = String(process.env.MONGODB_URI || '').trim();
+
+  if (!sandboxUri) {
+    problems.push('SHIPROCKET_SANDBOX_MONGODB_URI is not set');
+  } else {
+    if (prodUri && sandboxUri === prodUri) {
+      problems.push('sandbox URI is identical to MONGODB_URI');
+    }
+    const expectedDb = mongoDbNameFromUri(sandboxUri);
+    if (expectedDb && !/sandbox|test/i.test(expectedDb)) {
+      problems.push(`sandbox database "${expectedDb}" must contain "sandbox" or "test"`);
+    }
+    if (mongoose.connection.readyState === 1) {
+      const connected = String(mongoose.connection.db?.databaseName || '');
+      if (connected) {
+        if (expectedDb && connected !== expectedDb) {
+          problems.push(`connected database "${connected}" does not match sandbox URI database "${expectedDb}"`);
+        }
+        if (!/sandbox|test/i.test(connected)) {
+          problems.push(`connected database "${connected}" is not a sandbox/test database`);
+        }
+      }
+    }
+  }
+
+  if (problems.length) {
+    const err = new Error(`Sandbox database isolation failed: ${problems.join('; ')}`);
+    err.statusCode = 503;
+    err.code = 'SHIPROCKET_SANDBOX_DB_ISOLATION';
+    throw err;
+  }
+  return { ok: true };
+}
+
+/**
+ * Master enablement switch. SHIPROCKET_ENABLED=false disables every live
+ * Shiprocket operation (cron sync, admin actions). Webhooks are inbound and
+ * are unaffected. Default: enabled when credentials are configured.
+ */
+function isShiprocketEnabled() {
+  if (String(process.env.SHIPROCKET_ENABLED || '').trim().toLowerCase() === 'false') return false;
+  return isShiprocketConfigured();
+}
+
+/**
+ * Automatic shipment creation on order creation (COD + prepaid verify).
+ * Default FALSE for safe manual-fulfillment rollout — an admin must
+ * explicitly create the shipment. Set SHIPROCKET_AUTO_CREATE_SHIPMENT=true
+ * to restore automatic dispatch.
+ */
+function isAutoShipmentCreationEnabled() {
+  return String(process.env.SHIPROCKET_AUTO_CREATE_SHIPMENT || 'false').trim().toLowerCase() === 'true';
+}
+
+function isAutoAwbAssignmentEnabled() {
+  return String(process.env.SHIPROCKET_AUTO_ASSIGN_AWB || 'false').trim().toLowerCase() !== 'false';
+}
+
+function isAutoPickupEnabled() {
+  return String(process.env.SHIPROCKET_AUTO_PICKUP || 'false').trim().toLowerCase() !== 'false';
 }
 
 function getTokenTtlMs() {
   const raw = Number(process.env.SHIPROCKET_TOKEN_TTL_MS);
-  // Shiprocket token is typically valid for ~10 days, but we keep a shorter default TTL for safety.
+  // Shiprocket token is valid for ~10 days; we keep a shorter TTL for safety.
   return Number.isFinite(raw) && raw > 0 ? raw : 8 * 60 * 60 * 1000; // 8 hours
 }
 
@@ -32,26 +210,47 @@ function invalidateToken() {
 }
 
 async function loginAndGetToken() {
-  const email = getRequiredEnv('SHIPROCKET_EMAIL');
-  const password = getRequiredEnv('SHIPROCKET_PASSWORD');
+  if (!isShiprocketConfigured()) {
+    const err = new Error('Shiprocket is not configured (SHIPROCKET_EMAIL / SHIPROCKET_PASSWORD missing)');
+    err.statusCode = 503;
+    err.code = 'SHIPROCKET_NOT_CONFIGURED';
+    throw err;
+  }
+  const { email, password } = getShiprocketCredentials();
+  if (!email || !password) {
+    const err = new Error('Shiprocket is not configured (credentials missing for the active SHIPROCKET_ENV)');
+    err.statusCode = 503;
+    err.code = 'SHIPROCKET_NOT_CONFIGURED';
+    throw err;
+  }
 
-  const url = `${SHIPROCKET_BASE_URL}/auth/login`;
+  const url = `${getShiprocketBaseUrl()}/auth/login`;
   let res;
   try {
     res = await axios.post(url, { email, password }, { timeout: 30_000 });
   } catch (e) {
     const status = e?.response?.status;
     const data = e?.response?.data;
+    // Never log the password or the Authorization header; mask the email.
     console.error('[Shiprocket] Login failed', {
       email: maskEmail(email),
       status,
       data,
     });
-    throw e;
+    const err = new Error('Shiprocket authentication failed');
+    err.statusCode = status === 401 || status === 403 ? 502 : 503;
+    err.code = 'SHIPROCKET_AUTH_FAILED';
+    err.cause = e;
+    throw err;
   }
 
   const token = res?.data?.token;
-  if (!token) throw new Error('Shiprocket login did not return token');
+  if (!token) {
+    const err = new Error('Shiprocket login did not return token');
+    err.statusCode = 502;
+    err.code = 'SHIPROCKET_AUTH_FAILED';
+    throw err;
+  }
 
   console.log('[Shiprocket] Login success', {
     email: maskEmail(email),
@@ -122,119 +321,120 @@ async function shiprocketRequest(config, { retryOnAuth = true } = {}) {
   }
 }
 
-async function createAdhocOrder(payload) {
-  const url = `${SHIPROCKET_BASE_URL}/orders/create/adhoc`;
-  const res = await shiprocketRequest({ method: 'POST', url, data: payload });
-  return res.data;
+// ============ Package / shipment inputs ============
+
+function normalizePincode(raw) {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  return digits.length === 6 ? digits : '';
 }
 
-async function generateAwb({ shipmentId, courierId }) {
-  const url = `${SHIPROCKET_BASE_URL}/courier/assign/awb`;
-  const res = await shiprocketRequest({
-    method: 'POST',
-    url,
-    data: {
-      shipment_id: shipmentId,
-      courier_id: courierId,
-    },
-  });
-  return res.data;
+function getPickupPincode() {
+  const env = getShiprocketEnv();
+  const raw = env === 'sandbox'
+    ? (process.env.SHIPROCKET_SANDBOX_PICKUP_PINCODE || process.env.SHIPROCKET_PICKUP_PINCODE || '')
+    : (process.env.SHIPROCKET_PICKUP_PINCODE || '');
+  return normalizePincode(raw);
 }
 
-async function schedulePickup({ shipmentId }) {
-  const url = `${SHIPROCKET_BASE_URL}/courier/generate/pickup`;
-  const res = await shiprocketRequest({
-    method: 'POST',
-    url,
-    data: {
-      shipment_id: [shipmentId],
-    },
-  });
-  return res.data;
+function getPickupLocation() {
+  const env = getShiprocketEnv();
+  const raw = env === 'sandbox'
+    ? (process.env.SHIPROCKET_SANDBOX_PICKUP_LOCATION || process.env.SHIPROCKET_PICKUP_LOCATION || '')
+    : (process.env.SHIPROCKET_PICKUP_LOCATION || '');
+  return String(raw || '').trim();
 }
 
-async function getShiprocketOrderDetails(orderId) {
-  const url = `${SHIPROCKET_BASE_URL}/orders/show/${encodeURIComponent(String(orderId || ''))}`;
-  const res = await shiprocketRequest({ method: 'GET', url });
-  return res.data;
-}
+/**
+ * Computes package weight (kg) and dimensions (cm) for an order from the
+ * product records. Products missing weight/dimension data are reported so
+ * they can be configured in the admin panel; env-level package defaults act
+ * as the business fallback and are only used when configured.
+ */
+async function buildPackageInfo(order) {
+  const items = Array.isArray(order?.items) ? order.items : [];
+  const productIds = items
+    .map((it) => String(it?.productId || '').trim())
+    .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
 
-async function syncShipmentAwbFromShiprocket(shipment) {
-  try {
-    if (!shipment?.shiprocketOrderId) {
-      throw new Error('No Shiprocket order ID found');
+  const products = productIds.length
+    ? await ProductModel.find({ _id: { $in: productIds } })
+        .select('sku name weight dimensions')
+        .lean()
+    : [];
+  const productById = new Map(products.map((p) => [String(p._id), p]));
+
+  let totalWeightKg = 0;
+  let maxLength = 0;
+  let maxBreadth = 0;
+  let maxHeight = 0;
+  const missingWeight = [];
+  const missingDims = [];
+
+  for (const it of items) {
+    const qty = Math.max(1, Number(it?.quantity ?? 1) || 1);
+    const pid = String(it?.productId || '').trim();
+    const p = productById.get(pid);
+    const label = String(p?.sku || p?.name || it?.name || pid || 'unknown');
+
+    const w = Number(p?.weight ?? 0) || 0;
+    if (w > 0) totalWeightKg += w * qty;
+    else missingWeight.push(label);
+
+    const d = p?.dimensions || {};
+    const l = Number(d?.length ?? 0) || 0;
+    const b = Number(d?.width ?? d?.breadth ?? 0) || 0;
+    const h = Number(d?.height ?? 0) || 0;
+    if (l > 0 && b > 0 && h > 0) {
+      maxLength = Math.max(maxLength, l);
+      maxBreadth = Math.max(maxBreadth, b);
+      maxHeight = Math.max(maxHeight, h);
+    } else {
+      missingDims.push(label);
     }
-    
-    console.log(`[Shiprocket] Fetching order details for ${shipment.shiprocketOrderId}`);
-    const orderDetails = await getShiprocketOrderDetails(shipment.shiprocketOrderId);
-    
-    // Debug: log full response structure
-    console.log('[Shiprocket] Order details response:', JSON.stringify(orderDetails, null, 2).slice(0, 2000));
-    
-    // Extract AWB from response (handle different response structures)
-    const shipments = orderDetails?.shipments || [];
-    const firstShipment = shipments[0] || {};
-    
-    let awbNumber = firstShipment?.awb_code || orderDetails?.awb_code || null;
-    let courierName = firstShipment?.courier_name || orderDetails?.courier_name || null;
-    let trackingUrl = firstShipment?.tracking_url || orderDetails?.tracking_url || null;
-    const shipmentId = firstShipment?.shipment_id || orderDetails?.shipment_id || null;
-    
-    // If no AWB found but we have shipment_id, try to generate AWB
-    if (!awbNumber && shipmentId) {
-      console.log(`[Shiprocket] No AWB found, attempting to generate for shipment ${shipmentId}`);
-      const courierIdRaw = process.env.SHIPROCKET_DEFAULT_COURIER_ID;
-      const courierId = Number(courierIdRaw);
-      console.log(`[Shiprocket] Default courier ID: ${courierIdRaw}, parsed: ${courierId}`);
-      if (Number.isFinite(courierId) && courierId > 0) {
-        try {
-          const awbRes = await generateAwb({ shipmentId, courierId });
-          console.log('[Shiprocket] AWB generation response:', awbRes);
-          if (awbRes?.awb_code) {
-            awbNumber = awbRes.awb_code;
-            courierName = awbRes.courier_name || courierName;
-            console.log(`[Shiprocket] AWB generated: ${awbNumber}`);
-          } else if (awbRes?.response?.awb_code) {
-            awbNumber = awbRes.response.awb_code;
-            courierName = awbRes.response.courier_name || courierName;
-            console.log(`[Shiprocket] AWB generated from response: ${awbNumber}`);
-          }
-        } catch (awbError) {
-          console.error('[Shiprocket] AWB generation failed:', awbError?.response?.data || awbError.message);
-        }
-      } else {
-        console.error(`[Shiprocket] Invalid courier ID: ${courierIdRaw}. Please set SHIPROCKET_DEFAULT_COURIER_ID env variable.`);
-      }
-    }
-    
-    if (!awbNumber) {
-      throw new Error('No AWB found in Shiprocket response and failed to generate');
-    }
-    
-    console.log(`[Shiprocket] AWB synced: ${awbNumber}, Courier: ${courierName}`);
-    return { awbNumber, courierName, trackingUrl };
-  } catch (error) {
-    console.error('[Shiprocket] Failed to sync AWB:', error?.response?.data || error.message);
-    throw error;
   }
-}
 
-async function cancelShiprocketOrders({ ids }) {
-  const list = Array.isArray(ids) ? ids : [];
-  const clean = list.map((v) => String(v || '').trim()).filter(Boolean);
-  if (!clean.length) {
-    const err = new Error('No Shiprocket order ids to cancel');
-    err.statusCode = 400;
+  // Env-configured package defaults (business-level fallback).
+  const envWeight = Number(process.env.SHIPROCKET_PKG_WEIGHT || 0) || 0;
+  const envLength = Number(process.env.SHIPROCKET_PKG_LENGTH || 0) || 0;
+  const envBreadth = Number(process.env.SHIPROCKET_PKG_BREADTH || 0) || 0;
+  const envHeight = Number(process.env.SHIPROCKET_PKG_HEIGHT || 0) || 0;
+
+  const weightKg = totalWeightKg > 0 ? totalWeightKg : envWeight;
+  const length = envLength > 0 ? envLength : maxLength;
+  const breadth = envBreadth > 0 ? envBreadth : maxBreadth;
+  const height = envHeight > 0 ? envHeight : maxHeight;
+
+  const problems = [];
+  if (weightKg <= 0) problems.push('weight');
+  if (!(length > 0 && breadth > 0 && height > 0)) problems.push('dimensions');
+
+  if (missingWeight.length || missingDims.length) {
+    console.warn('[Shiprocket] Products missing shipping data:', {
+      order: order?.orderNumber,
+      missingWeight: [...new Set(missingWeight)],
+      missingDimensions: [...new Set(missingDims)],
+    });
+  }
+
+  if (problems.length) {
+    const err = new Error(
+      `Cannot determine package ${problems.join(' and ')} for order ${order?.orderNumber || ''}. ` +
+      'Configure product weight/dimensions or SHIPROCKET_PKG_* defaults.',
+    );
+    err.statusCode = 422;
+    err.code = 'SHIPMENT_PACKAGE_INCOMPLETE';
+    err.missing = { weight: [...new Set(missingWeight)], dimensions: [...new Set(missingDims)] };
     throw err;
   }
 
-  const url = `${SHIPROCKET_BASE_URL}/orders/cancel`;
-  const res = await shiprocketRequest({
-    method: 'POST',
-    url,
-    data: { ids: clean },
-  });
-  return res.data;
+  return {
+    weight: weightKg,
+    length,
+    breadth,
+    height,
+    declaredValue: Math.max(1, Number(order?.total || 0) || 0),
+  };
 }
 
 function buildOrderItemsFromOrder(order) {
@@ -263,23 +463,30 @@ function buildOrderItemsFromOrder(order) {
   });
 }
 
-function buildAdhocOrderPayloadFromOrder(order, { paymentMethod }) {
-  const pickupLocation = String(process.env.SHIPROCKET_PICKUP_LOCATION || 'Primary');
+function buildAdhocOrderPayloadFromOrder(order, { paymentMethod, packageInfo } = {}) {
+  const pickupLocation = getPickupLocation();
+  if (!pickupLocation) {
+    const err = new Error('SHIPROCKET_PICKUP_LOCATION is not configured');
+    err.statusCode = 503;
+    err.code = 'SHIPROCKET_NOT_CONFIGURED';
+    throw err;
+  }
 
   const orderDate = new Date().toISOString().split('T')[0];
   const customerName = String(order?.customer?.name || '');
   const address = order?.address || {};
 
-  // Validate and format pincode - must be exactly 6 digits
   const rawPincode = String(address?.postalCode || address?.pincode || '').trim();
-  const digitsOnly = rawPincode.replace(/\D/g, ''); // Remove non-digits
-  const validPincode = digitsOnly.length === 6 ? digitsOnly : '';
-  
+  const validPincode = normalizePincode(rawPincode);
   if (!validPincode) {
-    console.error('[Shiprocket] Invalid pincode:', rawPincode, '- Order:', order?.orderNumber);
+    const err = new Error(`Invalid delivery pincode "${rawPincode}" for order ${order?.orderNumber || ''}`);
+    err.statusCode = 422;
+    err.code = 'INVALID_PINCODE';
+    throw err;
   }
 
-  // NOTE: For single warehouse, pickup_location must match Shiprocket panel pickup name exactly.
+  const pkg = packageInfo || {};
+
   const payload = {
     order_id: String(order?.orderNumber || ''),
     order_date: orderDate,
@@ -293,7 +500,7 @@ function buildAdhocOrderPayloadFromOrder(order, { paymentMethod }) {
     billing_address_2: String(address?.line2 || ''),
     billing_city: String(address?.city || ''),
     billing_state: String(address?.state || ''),
-    billing_pincode: validPincode || '000000', // Default if invalid
+    billing_pincode: validPincode,
     billing_country: String(address?.country || 'India'),
     billing_email: String(order?.customer?.email || ''),
     billing_phone: String(order?.customer?.phone || ''),
@@ -305,49 +512,218 @@ function buildAdhocOrderPayloadFromOrder(order, { paymentMethod }) {
     payment_method: paymentMethod, // 'Prepaid' | 'COD'
     cod_amount: paymentMethod === 'COD' ? Number(order?.total || 0) : 0,
     shipping_charges: Number(order?.shipping || 0),
-    // Shiprocket order total typically adds these charges into Order Total.
-    // We use giftwrap_charges to carry COD charge (if any) and transaction_charges for tax.
     giftwrap_charges: paymentMethod === 'COD' ? Number(order?.codCharge || 0) : 0,
     transaction_charges: Number(order?.tax || 0),
     total_discount: 0,
     sub_total: Number(order?.subtotal || 0),
 
-    // Package dimensions (fallbacks). Ideally map from products/warehouse configs.
-    length: Number(process.env.SHIPROCKET_PKG_LENGTH || 10),
-    breadth: Number(process.env.SHIPROCKET_PKG_BREADTH || 10),
-    height: Number(process.env.SHIPROCKET_PKG_HEIGHT || 10),
-    weight: Number(process.env.SHIPROCKET_PKG_WEIGHT || 0.5),
+    length: Number(pkg.length),
+    breadth: Number(pkg.breadth),
+    height: Number(pkg.height),
+    weight: Number(pkg.weight),
   };
 
   return payload;
 }
 
-async function createShipmentForOrder(order, { paymentMethod }) {
-  try {
-    const payload = buildAdhocOrderPayloadFromOrder(order, { paymentMethod });
-    const result = await createAdhocOrder(payload);
+// ============ API endpoints ============
 
-    // If AWB not returned, generate AWB using default courier.
-    if (!result?.awb_code && result?.shipment_id) {
-      const courierIdRaw = process.env.SHIPROCKET_DEFAULT_COURIER_ID;
-      const courierId = Number(courierIdRaw);
+async function createAdhocOrder(payload) {
+  const url = `${getShiprocketBaseUrl()}/orders/create/adhoc`;
+  const res = await shiprocketRequest({ method: 'POST', url, data: payload });
+  return res.data;
+}
+
+async function createReturnOrder(payload) {
+  const url = `${getShiprocketBaseUrl()}/orders/create/return`;
+  const res = await shiprocketRequest({ method: 'POST', url, data: payload });
+  return res.data;
+}
+
+async function generateAwb({ shipmentId, courierId }) {
+  const url = `${getShiprocketBaseUrl()}/courier/assign/awb`;
+  const res = await shiprocketRequest({
+    method: 'POST',
+    url,
+    data: {
+      shipment_id: Number(shipmentId),
+      courier_id: Number(courierId),
+    },
+  });
+  return res.data;
+}
+
+async function schedulePickup({ shipmentId }) {
+  const url = `${getShiprocketBaseUrl()}/courier/generate/pickup`;
+  const res = await shiprocketRequest({
+    method: 'POST',
+    url,
+    data: {
+      shipment_id: [Number(shipmentId)],
+    },
+  });
+  return res.data;
+}
+
+async function generateLabel({ shipmentId }) {
+  const url = `${getShiprocketBaseUrl()}/courier/generate/label`;
+  const res = await shiprocketRequest({
+    method: 'POST',
+    url,
+    data: { shipment_id: [Number(shipmentId)] },
+  });
+  return res.data;
+}
+
+async function generateManifest({ shipmentId }) {
+  const url = `${getShiprocketBaseUrl()}/manifests/generate`;
+  const res = await shiprocketRequest({
+    method: 'POST',
+    url,
+    data: { shipment_id: [Number(shipmentId)] },
+  });
+  return res.data;
+}
+
+async function printManifest({ orderIds }) {
+  const ids = (Array.isArray(orderIds) ? orderIds : [orderIds])
+    .map((v) => Number(v))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (!ids.length) {
+    const err = new Error('No Shiprocket order ids for manifest');
+    err.statusCode = 400;
+    throw err;
+  }
+  const url = `${getShiprocketBaseUrl()}/manifests/print`;
+  const res = await shiprocketRequest({
+    method: 'POST',
+    url,
+    data: { order_id: ids },
+  });
+  return res.data;
+}
+
+/**
+ * Cancel shipments by AWB — official endpoint
+ * POST /orders/cancel/shipment/awbs { awbs: [...] }
+ */
+async function cancelShipmentsByAwb({ awbs }) {
+  const list = (Array.isArray(awbs) ? awbs : [awbs])
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  if (!list.length) {
+    const err = new Error('No AWB numbers to cancel');
+    err.statusCode = 400;
+    throw err;
+  }
+  const url = `${getShiprocketBaseUrl()}/orders/cancel/shipment/awbs`;
+  const res = await shiprocketRequest({ method: 'POST', url, data: { awbs: list } });
+  return res.data;
+}
+
+async function getServiceability({ pickupPincode, deliveryPincode, weight, cod, length, breadth, height, declaredValue }) {
+  const params = new URLSearchParams();
+  params.set('pickup_postcode', String(pickupPincode));
+  params.set('delivery_postcode', String(deliveryPincode));
+  if (cod === true || cod === 1) params.set('cod', '1');
+  else params.set('cod', '0');
+  if (Number(weight) > 0) params.set('weight', String(weight));
+  if (Number(length) > 0) params.set('length', String(length));
+  if (Number(breadth) > 0) params.set('breadth', String(breadth));
+  if (Number(height) > 0) params.set('height', String(height));
+  if (Number(declaredValue) > 0) params.set('declared_value', String(declaredValue));
+
+  const url = `${getShiprocketBaseUrl()}/courier/serviceability/?${params.toString()}`;
+  const res = await shiprocketRequest({ method: 'GET', url });
+  return res.data;
+}
+
+async function getShiprocketOrderDetails(orderId) {
+  const url = `${getShiprocketBaseUrl()}/orders/show/${encodeURIComponent(String(orderId || ''))}`;
+  const res = await shiprocketRequest({ method: 'GET', url });
+  return res.data;
+}
+
+async function getShiprocketOrders(page = 0, limit = 100) {
+  const url = `${getShiprocketBaseUrl()}/orders?page=${page}&limit=${limit}`;
+  const res = await shiprocketRequest({ method: 'GET', url });
+  return res.data;
+}
+
+/**
+ * Find Shiprocket orders by our stable internal reference. The adhoc payload
+ * sends `order_id = orderNumber`, which Shiprocket stores as
+ * `channel_order_id`. Used to reconcile ambiguous creation attempts (crash /
+ * timeout after the provider accepted the order) BEFORE creating a new one.
+ *
+ * @returns {Promise<Array<object>>} matching Shiprocket order objects
+ */
+async function findOrdersByChannelOrderId(channelOrderId) {
+  const ref = String(channelOrderId || '').trim();
+  if (!ref) return [];
+  const url = `${getShiprocketBaseUrl()}/orders?search=${encodeURIComponent(ref)}&per_page=20`;
+  const res = await shiprocketRequest({ method: 'GET', url });
+  const payload = res?.data;
+  const list = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload?.orders)
+        ? payload.orders
+        : [];
+  return list.filter((o) => String(o?.channel_order_id || '') === ref);
+}
+
+async function trackByAwb(awb) {
+  const url = `${getShiprocketBaseUrl()}/courier/track/awb/${encodeURIComponent(String(awb || ''))}`;
+  const res = await shiprocketRequest({ method: 'GET', url });
+  return res.data;
+}
+
+async function trackByShipment(shipmentId) {
+  const url = `${getShiprocketBaseUrl()}/courier/track/shipment/${encodeURIComponent(String(shipmentId || ''))}`;
+  const res = await shiprocketRequest({ method: 'GET', url });
+  return res.data;
+}
+
+// ============ Higher level helpers ============
+
+function extractAwbInfo(orderDetails) {
+  const shipments = orderDetails?.shipments || orderDetails?.data?.shipments || [];
+  const firstShipment = shipments[0] || {};
+  return {
+    awbNumber: firstShipment?.awb_code || orderDetails?.awb_code || orderDetails?.data?.awb_code || null,
+    courierName: firstShipment?.courier_name || orderDetails?.courier_name || orderDetails?.data?.courier_name || null,
+    trackingUrl: firstShipment?.tracking_url || orderDetails?.tracking_url || orderDetails?.data?.tracking_url || null,
+    shipmentId: firstShipment?.shipment_id || orderDetails?.shipment_id || orderDetails?.data?.shipment_id || null,
+  };
+}
+
+async function syncShipmentAwbFromShiprocket(shipment) {
+  try {
+    if (!shipment?.shiprocketOrderId) {
+      throw new Error('No Shiprocket order ID found');
+    }
+
+    const orderDetails = await getShiprocketOrderDetails(shipment.shiprocketOrderId);
+    const info = extractAwbInfo(orderDetails);
+    let { awbNumber, courierName, trackingUrl } = info;
+    const shipmentId = info.shipmentId || shipment.shiprocketShipmentId;
+
+    // If no AWB found but we have a shipment id, try to generate one —
+    // only when automatic AWB assignment is enabled; manual mode requires
+    // an explicit admin assign-awb action.
+    if (!awbNumber && shipmentId && isAutoAwbAssignmentEnabled()) {
+      const courierId = Number(process.env.SHIPROCKET_DEFAULT_COURIER_ID);
       if (Number.isFinite(courierId) && courierId > 0) {
         try {
-          console.log(`[Shiprocket] Generating AWB for shipment ${result.shipment_id} with courier ${courierId}`);
-          const awbRes = await generateAwb({ shipmentId: result.shipment_id, courierId });
-          console.log('[Shiprocket] AWB generation response:', awbRes);
-          
-          // Assign AWB from response (handle different response structures)
+          const awbRes = await generateAwb({ shipmentId, courierId });
           if (awbRes?.awb_code) {
-            result.awb_code = awbRes.awb_code;
-            result.courier_name = awbRes.courier_name || result.courier_name;
-            console.log(`[Shiprocket] AWB assigned: ${result.awb_code}`);
+            awbNumber = awbRes.awb_code;
+            courierName = awbRes.courier_name || courierName;
           } else if (awbRes?.response?.awb_code) {
-            result.awb_code = awbRes.response.awb_code;
-            result.courier_name = awbRes.response.courier_name || result.courier_name;
-            console.log(`[Shiprocket] AWB assigned from response: ${result.awb_code}`);
-          } else {
-            console.error('[Shiprocket] AWB generation succeeded but no AWB code in response:', awbRes);
+            awbNumber = awbRes.response.awb_code;
+            courierName = awbRes.response.courier_name || courierName;
           }
         } catch (awbError) {
           console.error('[Shiprocket] AWB generation failed:', awbError?.response?.data || awbError.message);
@@ -355,26 +731,92 @@ async function createShipmentForOrder(order, { paymentMethod }) {
       }
     }
 
-    // Only schedule pickup if AWB is assigned
-    if (result?.shipment_id && result?.awb_code) {
+    if (!awbNumber) {
+      throw new Error('No AWB found in Shiprocket response and failed to generate');
+    }
+
+    return { awbNumber, courierName, trackingUrl };
+  } catch (error) {
+    console.error('[Shiprocket] Failed to sync AWB:', error?.response?.data || error.message);
+    throw error;
+  }
+}
+
+async function cancelShiprocketOrders({ ids }) {
+  const list = Array.isArray(ids) ? ids : [];
+  const clean = list.map((v) => String(v || '').trim()).filter(Boolean);
+  if (!clean.length) {
+    const err = new Error('No Shiprocket order ids to cancel');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const url = `${getShiprocketBaseUrl()}/orders/cancel`;
+  const res = await shiprocketRequest({
+    method: 'POST',
+    url,
+    data: { ids: clean },
+  });
+  return res.data;
+}
+
+/**
+ * Create (or reuse) a Shiprocket shipment for an internal order.
+ *
+ * Options:
+ *  - paymentMethod: 'Prepaid' | 'COD'
+ *  - courierId: force a specific courier for AWB assignment
+ *  - autoAssignAwb: assign AWB automatically after order creation (default per env)
+ *  - schedulePickup: schedule pickup after AWB assignment (default per env)
+ */
+async function createShipmentForOrder(order, { paymentMethod, courierId, autoAssignAwb, schedulePickup: doPickup } = {}) {
+  try {
+    const packageInfo = await buildPackageInfo(order);
+    const payload = buildAdhocOrderPayloadFromOrder(order, { paymentMethod, packageInfo });
+    const result = await createAdhocOrder(payload);
+
+    const shouldAutoAwb = autoAssignAwb ?? isAutoAwbAssignmentEnabled();
+    const shouldPickup = doPickup ?? isAutoPickupEnabled();
+
+    const effectiveCourierId = Number.isFinite(Number(courierId)) && Number(courierId) > 0
+      ? Number(courierId)
+      : Number(process.env.SHIPROCKET_DEFAULT_COURIER_ID);
+
+    // Assign AWB if not already returned by order creation.
+    if (shouldAutoAwb && !result?.awb_code && result?.shipment_id && Number.isFinite(effectiveCourierId) && effectiveCourierId > 0) {
       try {
-        console.log(`[Shiprocket] Scheduling pickup for shipment ${result.shipment_id} with AWB ${result.awb_code}`);
+        const awbRes = await generateAwb({ shipmentId: result.shipment_id, courierId: effectiveCourierId });
+        if (awbRes?.awb_code) {
+          result.awb_code = awbRes.awb_code;
+          result.courier_name = awbRes.courier_name || result.courier_name;
+        } else if (awbRes?.response?.awb_code) {
+          result.awb_code = awbRes.response.awb_code;
+          result.courier_name = awbRes.response.courier_name || result.courier_name;
+        }
+      } catch (awbError) {
+        console.error('[Shiprocket] AWB generation failed:', awbError?.response?.data || awbError.message);
+      }
+    }
+
+    // Schedule pickup only when an AWB exists.
+    if (shouldPickup && result?.shipment_id && result?.awb_code) {
+      try {
         await schedulePickup({ shipmentId: result.shipment_id });
-        console.log('[Shiprocket] Pickup scheduled successfully');
       } catch (e) {
         console.error('[Shiprocket] Pickup scheduling failed:', e?.response?.data || e.message);
       }
-    } else if (result?.shipment_id && !result?.awb_code) {
-      console.error('[Shiprocket] Cannot schedule pickup - AWB not assigned for shipment:', result.shipment_id);
     }
 
     return result;
   } catch (e) {
+    if (e?.code === 'SHIPMENT_PACKAGE_INCOMPLETE' || e?.code === 'INVALID_PINCODE' || e?.code === 'SHIPROCKET_NOT_CONFIGURED') {
+      throw e;
+    }
     const data = e?.response?.data;
     console.error('[Shiprocket] Create shipment failed:', data || e.message);
     const msg = data?.message || data?.error || e.message || 'Shiprocket error';
     const err = new Error(msg);
-    err.statusCode = e?.response?.status || 500;
+    err.statusCode = e?.response?.status || e?.statusCode || 500;
     err.raw = data;
     throw err;
   }
@@ -382,12 +824,37 @@ async function createShipmentForOrder(order, { paymentMethod }) {
 
 module.exports = {
   getShiprocketToken,
+  getShiprocketEnv,
+  getShiprocketBaseUrl,
+  getShiprocketCredentials,
+  getSandboxMongoUri,
+  assertSandboxDbIsolation,
+  isShiprocketConfigured,
+  isShiprocketEnabled,
+  isAutoShipmentCreationEnabled,
+  isAutoAwbAssignmentEnabled,
+  isAutoPickupEnabled,
   invalidateToken,
   shiprocketRequest,
   createAdhocOrder,
+  createReturnOrder,
   generateAwb,
   schedulePickup,
+  generateLabel,
+  generateManifest,
+  printManifest,
+  cancelShipmentsByAwb,
+  getServiceability,
+  getPickupPincode,
+  getPickupLocation,
+  normalizePincode,
+  buildPackageInfo,
   getShiprocketOrderDetails,
+  getShiprocketOrders,
+  findOrdersByChannelOrderId,
+  trackByAwb,
+  trackByShipment,
+  extractAwbInfo,
   syncShipmentAwbFromShiprocket,
   cancelShiprocketOrders,
   buildOrderItemsFromOrder,

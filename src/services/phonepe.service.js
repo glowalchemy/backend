@@ -1,0 +1,161 @@
+/**
+ * PhonePe Payment Gateway service (PG v2 — Standard Checkout).
+ *
+ * Authentication: OAuth2-style client credentials (clientId / clientSecret /
+ * clientVersion) via the official `pg-sdk-node` SDK. The legacy PG v1
+ * Salt Key / Salt Index + X-VERIFY scheme is NOT used for payments or refunds.
+ *
+ * Environment resolution:
+ *   PHONEPE_ENV=PRODUCTION|PROD|LIVE  -> Env.PRODUCTION (requires NODE_ENV=production
+ *                                        or PHONEPE_ALLOW_PROD_IN_DEV=true)
+ *   anything else (UAT/SANDBOX/unset) -> Env.SANDBOX
+ *
+ * Credential isolation:
+ *   SANDBOX  -> PHONEPE_SANDBOX_CLIENT_ID / _SECRET / _VERSION preferred;
+ *               falls back to PHONEPE_CLIENT_* (which must then hold UAT creds).
+ *   PRODUCTION -> PHONEPE_CLIENT_* only. Sandbox credentials are never used
+ *               against the production endpoint and vice versa.
+ */
+
+const { Env, StandardCheckoutClient, RefundRequest } = require('pg-sdk-node');
+
+const PHONEPE_MIN_AMOUNT_PAISE = 100; // PhonePe minimum order amount (₹1)
+
+function getPhonePeRawEnv() {
+  return String(process.env.PHONEPE_ENV || '').trim().toUpperCase();
+}
+
+function isPhonePeSandboxExplicit() {
+  return ['UAT', 'SANDBOX', 'TEST'].includes(getPhonePeRawEnv());
+}
+
+function getPhonePeSdkEnv() {
+  const raw = getPhonePeRawEnv();
+  const wantsProd = raw === 'PROD' || raw === 'PRODUCTION' || raw === 'LIVE';
+  const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  const isNodeProd = nodeEnv === 'production';
+  const allowProdInDev = String(process.env.PHONEPE_ALLOW_PROD_IN_DEV || '').trim().toLowerCase() === 'true';
+
+  console.log('[PhonePe Env Check]', {
+    PHONEPE_ENV: raw,
+    wantsProd,
+    NODE_ENV: nodeEnv,
+    isNodeProd,
+    PHONEPE_ALLOW_PROD_IN_DEV: allowProdInDev,
+    willUseProduction: wantsProd && (isNodeProd || allowProdInDev),
+  });
+
+  // Most common cause of 401 Invalid Client: sandbox credentials used against production env.
+  // To avoid accidental prod calls during local development, require an explicit override.
+  if (wantsProd && !isNodeProd && !allowProdInDev) {
+    console.log('[PhonePe Env Check] FORCING SANDBOX: Production requested but NODE_ENV is not "production" and PHONEPE_ALLOW_PROD_IN_DEV is not "true"');
+    return Env.SANDBOX;
+  }
+
+  return wantsProd ? Env.PRODUCTION : Env.SANDBOX;
+}
+
+function isPhonePeEnabled() {
+  const raw = String(process.env.PHONEPE_ENABLED || 'true').trim().toLowerCase();
+  return raw !== 'false' && raw !== '0' && raw !== 'no';
+}
+
+function getPhonePeCredentials(resolvedEnv) {
+  const isSandbox = resolvedEnv === Env.SANDBOX;
+  const prefix = isSandbox ? 'PHONEPE_SANDBOX_' : 'PHONEPE_';
+
+  let clientId = String(process.env[`${prefix}CLIENT_ID`] || '').trim();
+  let clientSecret = String(process.env[`${prefix}CLIENT_SECRET`] || '').trim();
+  let clientVersion = String(process.env[`${prefix}CLIENT_VERSION`] || '').trim();
+
+  // Sandbox may fall back to the primary PHONEPE_CLIENT_* vars (UAT creds).
+  // Production NEVER falls back to sandbox credentials.
+  if (isSandbox && (!clientId || !clientSecret || !clientVersion)) {
+    clientId = String(process.env.PHONEPE_CLIENT_ID || '').trim();
+    clientSecret = String(process.env.PHONEPE_CLIENT_SECRET || '').trim();
+    clientVersion = String(process.env.PHONEPE_CLIENT_VERSION || '').trim();
+  }
+
+  return { clientId, clientSecret, clientVersion };
+}
+
+function isPhonePeConfigured() {
+  const resolvedEnv = getPhonePeSdkEnv();
+  const { clientId, clientSecret, clientVersion } = getPhonePeCredentials(resolvedEnv);
+  return Boolean(clientId && clientSecret && clientVersion);
+}
+
+let phonePeClientSingleton = null;
+let phonePeClientInitLogged = false;
+
+function getPhonePeClient() {
+  if (phonePeClientSingleton) return phonePeClientSingleton;
+
+  const resolvedEnv = getPhonePeSdkEnv();
+  const { clientId, clientSecret, clientVersion } = getPhonePeCredentials(resolvedEnv);
+
+  if (!phonePeClientInitLogged) {
+    phonePeClientInitLogged = true;
+    const cid = clientId;
+    const cidMasked = cid ? `${cid.slice(0, 6)}...${cid.slice(-4)}` : '';
+    console.log('[PhonePe SDK] init', {
+      env: getPhonePeRawEnv() || 'SANDBOX',
+      resolvedEnv: resolvedEnv === Env.PRODUCTION ? 'PRODUCTION' : 'SANDBOX',
+      nodeEnv: process.env.NODE_ENV,
+      clientId: cidMasked,
+      clientSecretLen: clientSecret ? clientSecret.length : 0,
+      clientVersion,
+      credentialSource: resolvedEnv === Env.SANDBOX && process.env.PHONEPE_SANDBOX_CLIENT_ID ? 'PHONEPE_SANDBOX_*' : 'PHONEPE_*',
+    });
+  }
+
+  if (!clientId || !clientSecret || !clientVersion) {
+    console.warn('PhonePe payment integration not configured. Payment functionality will be limited.');
+    return {
+      createTransaction: async () => ({ success: false, message: 'Payment service not configured' }),
+      statusByTransactionId: async () => ({ success: false, message: 'Payment service not configured' }),
+    };
+  }
+
+  phonePeClientSingleton = new StandardCheckoutClient(clientId, clientSecret, clientVersion, resolvedEnv, false);
+  return phonePeClientSingleton;
+}
+
+/** Test hook: reset the singleton between tests. */
+function resetPhonePeClient() {
+  phonePeClientSingleton = null;
+  phonePeClientInitLogged = false;
+}
+
+/**
+ * Initiate a refund via the PG v2 SDK (RefundRequest).
+ * Returns the SDK response. Throws on failure.
+ */
+async function initiatePhonePeRefundSDK({ providerOrderId, refundId, amountRupees }) {
+  // Call through module.exports so tests can stub getPhonePeClient.
+  const client = module.exports.getPhonePeClient();
+  if (typeof client.refund !== 'function') {
+    throw new Error('PhonePe client does not support refunds (not configured)');
+  }
+  const refundAmountPaise = Math.round(Number(amountRupees) * 100);
+  const refundRequest = RefundRequest.builder()
+    .merchantRefundId(String(refundId))
+    .originalMerchantOrderId(String(providerOrderId))
+    .amount(refundAmountPaise)
+    .build();
+  return client.refund(refundRequest);
+}
+
+module.exports = {
+  PHONEPE_MIN_AMOUNT_PAISE,
+  Env,
+  getPhonePeRawEnv,
+  isPhonePeSandboxExplicit,
+  getPhonePeSdkEnv,
+  isPhonePeEnabled,
+  isPhonePeConfigured,
+  getPhonePeCredentials,
+  getPhonePeClient,
+  resetPhonePeClient,
+  initiatePhonePeRefundSDK,
+};

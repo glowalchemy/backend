@@ -4,81 +4,98 @@ const mongoose = require('mongoose');
 const crypto = require('crypto');
 const https = require('https');
 
-const { Env, StandardCheckoutClient, StandardCheckoutPayRequest, RefundRequest, MetaInfo } = require('pg-sdk-node');
+const { Env, StandardCheckoutPayRequest, MetaInfo } = require('pg-sdk-node');
 
 const { AdminModel } = require('../models/admin');
 const { UserModel } = require('../models/user');
 const { ProductModel } = require('../models/product');
 const domainEvents = require('../services/domainEvents');
 const { calculateOrderTotals } = require('../services/shippingCalculator');
+const phonepeService = require('../services/phonepe.service');
 
 const router = express.Router();
 
 const JWT_SECRET = require('../config').jwtSecret;
 
+// Thin wrappers so tests can stub phonepeService.getPhonePeClient.
 function getPhonePeSdkEnv() {
-  const raw = String(process.env.PHONEPE_ENV || '').trim().toUpperCase();
-  const wantsProd = raw === 'PROD' || raw === 'PRODUCTION' || raw === 'LIVE';
-  const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
-  const isNodeProd = nodeEnv === 'production';
-  const allowProdInDev = String(process.env.PHONEPE_ALLOW_PROD_IN_DEV || '').trim().toLowerCase() === 'true';
-
-  console.log('[PhonePe Env Check]', {
-    PHONEPE_ENV: raw,
-    wantsProd,
-    NODE_ENV: nodeEnv,
-    isNodeProd,
-    PHONEPE_ALLOW_PROD_IN_DEV: allowProdInDev,
-    willUseProduction: wantsProd && (isNodeProd || allowProdInDev),
-  });
-
-  // Most common cause of 401 Invalid Client: sandbox credentials used against production env.
-  // To avoid accidental prod calls during local development, require an explicit override.
-  if (wantsProd && !isNodeProd && !allowProdInDev) {
-    console.log('[PhonePe Env Check] FORCING SANDBOX: Production requested but NODE_ENV is not "production" and PHONEPE_ALLOW_PROD_IN_DEV is not "true"');
-    return Env.SANDBOX;
-  }
-
-  return wantsProd ? Env.PRODUCTION : Env.SANDBOX;
+  return phonepeService.getPhonePeSdkEnv();
+}
+function getPhonePeClient() {
+  return phonepeService.getPhonePeClient();
+}
+function isPhonePeEnabled() {
+  return phonepeService.isPhonePeEnabled();
+}
+function isPhonePeConfigured() {
+  return phonepeService.isPhonePeConfigured();
 }
 
-let phonePeClientSingleton = null;
-let phonePeClientInitLogged = false;
-function getPhonePeClient() {
-  if (phonePeClientSingleton) return phonePeClientSingleton;
+// Order statuses from which a payment-success transition to 'paid' is allowed.
+// Never resurrect cancelled/shipped/delivered/returned orders.
+const ORDER_PAYABLE_STATUSES = ['new', 'processing', 'paid', 'paid_but_shipment_failed'];
 
-  const clientId = String(process.env.PHONEPE_CLIENT_ID || '').trim();
-  const clientSecret = String(process.env.PHONEPE_CLIENT_SECRET || '').trim();
-  const clientVersion = String(process.env.PHONEPE_CLIENT_VERSION || '').trim();
+// Payment statuses that must never be regressed by a stale provider response.
+const TERMINAL_PAYMENT_STATUSES = new Set(['completed', 'refunded']);
 
-  const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
-  const resolvedEnv = getPhonePeSdkEnv();
-  
-  if (!phonePeClientInitLogged) {
-    phonePeClientInitLogged = true;
-    const cid = clientId;
-    const cidMasked = cid ? `${cid.slice(0, 6)}...${cid.slice(-4)}` : '';
-    console.log('[PhonePe SDK] init', {
-      env: String(process.env.PHONEPE_ENV || '').trim() || 'SANDBOX',
-      resolvedEnv: resolvedEnv === Env.PRODUCTION ? 'PRODUCTION' : 'SANDBOX',
-      nodeEnv: process.env.NODE_ENV,
-      clientId: cidMasked,
-      clientSecretLen: clientSecret ? clientSecret.length : 0,
-      clientVersion,
-    });
+/**
+ * Guard against payment status regression (e.g. completed -> pending caused by
+ * an out-of-order or stale provider response). Returns the status that should
+ * actually be persisted.
+ */
+function guardPaymentStatusRegression(currentStatus, nextStatus) {
+  if (TERMINAL_PAYMENT_STATUSES.has(String(currentStatus)) && !TERMINAL_PAYMENT_STATUSES.has(String(nextStatus))) {
+    return String(currentStatus);
   }
+  // 'refunded' is fully terminal — nothing may overwrite it.
+  if (String(currentStatus) === 'refunded') return 'refunded';
+  return nextStatus;
+}
 
-  if (!clientId || !clientSecret || !clientVersion) {
-    console.warn('PhonePe payment integration not configured. Payment functionality will be limited.');
-    // Return a mock client for graceful degradation
-    return {
-      createTransaction: async () => ({ success: false, message: 'Payment service not configured' }),
-      statusByTransactionId: async () => ({ success: false, message: 'Payment service not configured' }),
-    };
+/**
+ * Atomically transition an order to 'paid' only from payable states.
+ * Returns the updated order doc, or null if the order is in a non-payable state.
+ */
+async function markOrderPaidIfPayable(orderId, nowIso, source, paymentMethod) {
+  if (!orderId) return null;
+  const updated = await Order.findOneAndUpdate(
+    { _id: orderId, status: { $in: ORDER_PAYABLE_STATUSES } },
+    {
+      $set: { status: 'paid', paymentMethod: String(paymentMethod || 'phonepe') },
+      $setOnInsert: { createdAtIso: nowIso, 'statusTimestamps.paid': nowIso },
+      $push: { statusHistory: { status: 'paid', at: nowIso, source: String(source || 'phonepe') } },
+    },
+    { new: true },
+  );
+  return updated;
+}
+
+/**
+ * Atomically claim the right to create the Order for a payment.
+ * Prevents duplicate orders when webhook + /verify (or retries) race.
+ * A claim older than ORDER_CLAIM_STALE_MS is considered abandoned and reclaimable.
+ */
+const ORDER_CLAIM_STALE_MS = 10 * 60 * 1000;
+async function claimOrderCreation(paymentId) {
+  const staleBefore = new Date(Date.now() - ORDER_CLAIM_STALE_MS).toISOString();
+  const claimed = await Payment.findOneAndUpdate(
+    {
+      _id: paymentId,
+      $or: [{ order: { $exists: false } }, { order: null }],
+      $or: [{ orderClaimAt: { $exists: false } }, { orderClaimAt: null }, { orderClaimAt: { $lt: staleBefore } }],
+    },
+    { $set: { orderClaimAt: new Date().toISOString() } },
+    { new: true },
+  );
+  return claimed;
+}
+
+async function releaseOrderClaim(paymentId) {
+  try {
+    await Payment.updateOne({ _id: paymentId }, { $unset: { orderClaimAt: '' } });
+  } catch (_e) {
+    // best-effort
   }
-
-  phonePeClientSingleton = new StandardCheckoutClient(clientId, clientSecret, clientVersion, resolvedEnv, false);
-  return phonePeClientSingleton;
 }
 
 function extractPhonePeRedirectUrl(payResponse) {
@@ -318,7 +335,14 @@ router.get('/methods', async (_req, res) => {
   return res.json({
     success: true,
     data: [
-      { id: 'phonepe', type: 'phonepe', name: 'PhonePe', icon: '📱', enabled: true },
+      {
+        id: 'phonepe',
+        type: 'phonepe',
+        name: 'PhonePe',
+        icon: '📱',
+        enabled: isPhonePeEnabled() && isPhonePeConfigured(),
+        configured: isPhonePeConfigured(),
+      },
       { id: 'upi', type: 'upi', name: 'UPI', icon: '💳', enabled: true },
     ],
   });
@@ -331,6 +355,9 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
     if (!merchantOrderId) {
       return res.status(400).json({ success: false, message: 'merchantOrderId is required' });
     }
+    if (!isPhonePeConfigured()) {
+      return res.status(503).json({ success: false, message: 'PhonePe payment gateway is not configured' });
+    }
 
     const client = getPhonePeClient();
     const resp = await client.getOrderStatus(merchantOrderId, true);
@@ -341,14 +368,15 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
     const payment = await Payment.findOne({ user: new mongoose.Types.ObjectId(req.userId), provider: 'phonepe', providerOrderId: merchantOrderId });
     if (payment) {
       const nowIso = new Date().toISOString();
+      const persistedStatus = guardPaymentStatusRegression(payment.status, nextStatus);
       const set = {
-        status: nextStatus,
         providerStatus: providerState,
         updatedAt: new Date(),
       };
-      if (nextStatus === 'completed') set.paidAtIso = payment.paidAtIso || nowIso;
-      if (nextStatus === 'failed') set.failedAtIso = payment.failedAtIso || nowIso;
-      if (nextStatus === 'refunded') set.refundedAtIso = payment.refundedAtIso || nowIso;
+      if (persistedStatus !== payment.status) set.status = persistedStatus;
+      if (persistedStatus === 'completed') set.paidAtIso = payment.paidAtIso || nowIso;
+      if (persistedStatus === 'failed') set.failedAtIso = payment.failedAtIso || nowIso;
+      if (persistedStatus === 'refunded') set.refundedAtIso = payment.refundedAtIso || nowIso;
 
       await Payment.updateOne(
         { _id: payment._id },
@@ -356,50 +384,35 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
           $set: set,
           $push: {
             eventHistory: {
-              provider: 'phonepe',
-              event: 'status',
-              state: providerState,
-              at: nowIso,
-              merchantOrderId,
-              raw: json,
+              $each: [
+                {
+                  provider: 'phonepe',
+                  event: 'status',
+                  state: providerState,
+                  at: nowIso,
+                  merchantOrderId,
+                  raw: json,
+                },
+              ],
+              $slice: -200,
             },
           },
         },
       );
 
-      if (nextStatus === 'completed' && payment.order) {
-        await Order.updateOne(
-          { _id: payment.order },
-          {
-            $set: { status: 'paid' },
-            $push: { statusHistory: { status: 'paid', at: nowIso, source: 'phonepe' } },
-          },
-        );
+      if (persistedStatus === 'completed' && payment.order) {
+        await markOrderPaidIfPayable(payment.order, nowIso, 'phonepe', payment.paymentMethod || 'phonepe');
 
         // Ensure Shiprocket shipment exists for paid prepaid orders (idempotent).
-        try {
-          const { Shipment } = require('../models/shipment');
-          const existing = await Shipment.findOne({ order: payment.order }).lean();
-          if (!existing) {
-            const updatedOrder = await Order.findById(payment.order);
-            if (updatedOrder) {
-              const { createShipmentForOrder } = require('../services/shiprocket.service');
-              const shiprocketResult = await createShipmentForOrder(updatedOrder, { paymentMethod: 'Prepaid' });
-
-              await Shipment.create({
-                order: updatedOrder._id,
-                shiprocketOrderId: String(shiprocketResult?.order_id || ''),
-                shiprocketShipmentId: String(shiprocketResult?.shipment_id || ''),
-                courierId: Number(shiprocketResult?.courier_id || 0) || 0,
-                awbNumber: String(shiprocketResult?.awb_code || ''),
-                courierName: String(shiprocketResult?.courier_name || ''),
-                status: 'new',
-                trackingUrl: shiprocketResult?.tracking_url || '',
-                estimatedDelivery: shiprocketResult?.estimated_delivery_days
-                  ? new Date(Date.now() + Number(shiprocketResult.estimated_delivery_days) * 24 * 60 * 60 * 1000)
-                  : null,
-                eventHistory: [{ status: 'new', at: new Date(), raw: shiprocketResult }],
-              });
+        // Skipped entirely in manual fulfillment mode — admin creates it.
+        const { isAutoShipmentCreationEnabled } = require('../services/shiprocket.service');
+        if (isAutoShipmentCreationEnabled()) try {
+          const { ensureShipmentForOrder } = require('../services/shipmentLifecycle');
+          const updatedOrder = await Order.findById(payment.order);
+          if (updatedOrder) {
+            const result = await ensureShipmentForOrder(updatedOrder, { paymentMethod: 'Prepaid' });
+            if (!result.ok) {
+              throw result.error || new Error('Shiprocket shipment creation failed');
             }
           }
         } catch (e) {
@@ -415,19 +428,24 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
               },
             );
             const { Shipment } = require('../models/shipment');
-            await Shipment.create({
-              order: payment.order,
-              shiprocketOrderId: '',
-              shiprocketShipmentId: '',
-              courierId: 0,
-              awbNumber: '',
-              courierName: '',
-              status: 'failed',
-              lastError: e.message,
-              nextRetryAfter: new Date(Date.now() + 30 * 1000), // 30 seconds
-              retryCount: 1,
-              eventHistory: [{ status: 'failed', at: new Date(), raw: { error: e.message, details: e?.raw } }],
-            });
+            const { getShiprocketEnv } = require('../services/shiprocket.service');
+            const existingFailed = await Shipment.findOne({ order: payment.order }).select('_id').lean();
+            if (!existingFailed) {
+              await Shipment.create({
+                order: payment.order,
+                environment: getShiprocketEnv(),
+                shiprocketOrderId: '',
+                shiprocketShipmentId: '',
+                courierId: 0,
+                awbNumber: '',
+                courierName: '',
+                status: 'failed',
+                lastError: e.message,
+                nextRetryAfter: new Date(Date.now() + 30 * 1000), // 30 seconds
+                retryCount: 1,
+                eventHistory: [{ status: 'failed', at: new Date(), raw: { error: e.message, details: e?.raw } }],
+              });
+            }
           } catch (e2) {
             console.error('Failed to record Shiprocket status failure:', e2);
           }
@@ -442,8 +460,19 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
   }
 });
 
-router.post('/phonepe/refund', authenticateToken, async (req, res) => {
+// POST /api/payments/phonepe/refund — ADMIN ONLY.
+// Customers must never be able to refund their own payments.
+router.post('/phonepe/refund', async (req, res) => {
   try {
+    const auth = await authenticateAny(req, res);
+    if (!auth) return;
+    if (auth.type !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Admin access required' });
+    }
+    if (!isPhonePeEnabled()) {
+      return res.status(503).json({ success: false, message: 'PhonePe payments are disabled' });
+    }
+
     const paymentId = String(req.body?.paymentId || '').trim();
     const amount = Number(req.body?.amount);
 
@@ -454,9 +483,17 @@ router.post('/phonepe/refund', authenticateToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid refund amount is required' });
     }
 
-    const payment = await Payment.findOne({ _id: new mongoose.Types.ObjectId(paymentId), user: new mongoose.Types.ObjectId(req.userId), provider: 'phonepe' });
-    if (!payment) {
+    const payment = await Payment.findById(new mongoose.Types.ObjectId(paymentId));
+    if (!payment || payment.provider !== 'phonepe') {
       return res.status(404).json({ success: false, message: 'Payment not found' });
+    }
+
+    // Only completed payments can be refunded.
+    if (payment.status !== 'completed') {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot refund payment in status '${payment.status}'`,
+      });
     }
 
     const providerOrderId = String(payment.providerOrderId || '').trim();
@@ -464,40 +501,91 @@ router.post('/phonepe/refund', authenticateToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Payment has no providerOrderId' });
     }
 
+    // Cumulative refund tracking — prevents over-refunding and duplicate refunds.
+    const alreadyRefunded = Number(payment.metadata?.refundedAmount ?? 0) || 0;
+    const payableAmount = Number(payment.amount ?? 0) || 0;
+    const remaining = Math.round((payableAmount - alreadyRefunded) * 100) / 100;
+    if (amount > remaining + 0.001) {
+      return res.status(400).json({
+        success: false,
+        message: `Refund amount exceeds refundable balance (remaining: ${remaining})`,
+      });
+    }
+
+    // Atomic refund claim — prevents concurrent duplicate refund requests.
+    const claimStaleMs = 10 * 60 * 1000;
+    const staleBefore = new Date(Date.now() - claimStaleMs).toISOString();
+    const claimed = await Payment.findOneAndUpdate(
+      {
+        _id: payment._id,
+        status: 'completed',
+        $or: [
+          { refundClaimAt: { $exists: false } },
+          { refundClaimAt: null },
+          { refundClaimAt: { $lt: staleBefore } },
+        ],
+      },
+      { $set: { refundClaimAt: new Date().toISOString() } },
+      { new: true },
+    );
+    if (!claimed) {
+      return res.status(409).json({ success: false, message: 'A refund is already in progress for this payment' });
+    }
+
     const refundId = `refund_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
 
-    const refundAmountPaise = Math.round(amount * 100);
-    const refundRequest = RefundRequest.builder()
-      .merchantRefundId(refundId)
-      .originalMerchantOrderId(providerOrderId)
-      .amount(refundAmountPaise)
-      .build();
+    let json;
+    try {
+      json = await phonepeService.initiatePhonePeRefundSDK({
+        providerOrderId,
+        refundId,
+        amountRupees: amount,
+      });
+    } catch (e) {
+      await Payment.updateOne({ _id: payment._id }, { $unset: { refundClaimAt: '' } });
+      throw e;
+    }
 
-    const client = getPhonePeClient();
-    const json = await client.refund(refundRequest);
     const nowIso = new Date().toISOString();
+    const newRefundedTotal = Math.round((alreadyRefunded + amount) * 100) / 100;
+    const fullyRefunded = newRefundedTotal >= payableAmount - 0.001;
+
+    const set = {
+      updatedAt: new Date(),
+      'metadata.refundedAmount': newRefundedTotal,
+      'metadata.phonepeRefund': json,
+      'metadata.phonepeRefundId': refundId,
+    };
+    if (fullyRefunded) {
+      set.status = 'refunded';
+      set.refundedAtIso = nowIso;
+    }
 
     await Payment.updateOne(
       { _id: payment._id },
       {
-        $set: {
-          updatedAt: new Date(),
-          metadata: { ...(payment.metadata || {}), phonepeRefund: json, phonepeRefundId: refundId },
-        },
+        $set: set,
+        $unset: { refundClaimAt: '' },
         $push: {
           eventHistory: {
-            provider: 'phonepe',
-            event: 'refund',
-            state: String(json?.data?.state || json?.data?.status || 'REFUND_REQUESTED'),
-            at: nowIso,
-            merchantOrderId: providerOrderId,
-            raw: json,
+            $each: [
+              {
+                provider: 'phonepe',
+                event: 'refund',
+                state: String(json?.data?.state || json?.data?.status || 'REFUND_REQUESTED'),
+                at: nowIso,
+                merchantOrderId: providerOrderId,
+                amount,
+                raw: json,
+              },
+            ],
+            $slice: -200,
           },
         },
       },
     );
 
-    return res.json({ success: true, data: json, refundId });
+    return res.json({ success: true, data: json, refundId, fullyRefunded });
   } catch (e) {
     console.error('PhonePe refund error:', e);
     return res.status(500).json({ success: false, message: 'Failed to initiate refund' });
@@ -553,6 +641,7 @@ router.get('/transactions', async (req, res) => {
     }
 
     const { Shipment } = require('../models/shipment');
+            const { getShiprocketEnv } = require('../services/shiprocket.service');
     const { Order } = require('../models/order');
 
     const docs = await Payment.find(q)
@@ -963,13 +1052,29 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
     const nextStatus = normalizePaymentStatusFromPhonePe(details.state);
     const nowIso = new Date().toISOString();
 
+    // Amount verification: PhonePe reports amounts in paise; payment.amount is rupees.
+    // A mismatch means our recorded amount differs from what PhonePe processed —
+    // record it loudly but do not block (the charged amount was fixed at initiation).
+    const expectedPaise = Math.round(Number(payment.amount ?? 0) * 100);
+    const reportedPaise = Math.round(Number(details.amount ?? 0));
+    const amountMismatch = reportedPaise > 0 && Math.abs(reportedPaise - expectedPaise) > 0;
+    if (amountMismatch) {
+      console.error('[PhonePe Webhook] Amount mismatch:', {
+        merchantOrderId: details.merchantOrderId,
+        expectedPaise,
+        reportedPaise,
+      });
+    }
+
+    // Never regress terminal payment states on out-of-order/stale webhooks.
+    const persistedStatus = guardPaymentStatusRegression(payment.status, nextStatus);
+
     // State machine: validate payment status transition
     const { validateTransition } = require('../middleware/stateMachine');
     try {
-      validateTransition('payment', payment.status, nextStatus);
+      validateTransition('payment', payment.status, persistedStatus);
     } catch (e) {
       console.error('Invalid payment transition:', e.message);
-      // Optionally: reject or allow with warning
     }
 
     const historyItem = {
@@ -983,46 +1088,54 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
       paymentMode: details.paymentMode,
       amount: details.amount,
       timestamp: details.timestamp,
+      amountMismatch: amountMismatch || undefined,
       raw: details.raw,
     };
 
     const set = {
-      status: nextStatus,
       providerStatus: details.state,
       transactionId: details.transactionId || payment.transactionId,
       paymentMode: details.paymentMode || payment.paymentMode,
       metadata: { ...(payment.metadata || {}), payerVpa: details.payerVpa || (payment.metadata && payment.metadata.payerVpa) || '' },
       updatedAt: new Date(),
     };
+    if (persistedStatus !== payment.status) set.status = persistedStatus;
 
-    if (nextStatus === 'completed') set.paidAtIso = payment.paidAtIso || nowIso;
-    if (nextStatus === 'failed') set.failedAtIso = payment.failedAtIso || nowIso;
-    if (nextStatus === 'refunded') set.refundedAtIso = payment.refundedAtIso || nowIso;
+    if (persistedStatus === 'completed') set.paidAtIso = payment.paidAtIso || nowIso;
+    if (persistedStatus === 'failed') set.failedAtIso = payment.failedAtIso || nowIso;
+    if (persistedStatus === 'refunded') set.refundedAtIso = payment.refundedAtIso || nowIso;
 
     await Payment.updateOne(
       { _id: payment._id },
       {
         $set: set,
-        $push: { eventHistory: historyItem },
+        $push: { eventHistory: { $each: [historyItem], $slice: -200 } },
       },
     );
 
+    const effectiveStatus = persistedStatus;
+
     // Ensure order is marked paid when payment is completed
     let updatedOrder = null;
-    if (nextStatus === 'completed') {
+    if (effectiveStatus === 'completed') {
       if (payment.order) {
-        await Order.updateOne(
-          { _id: payment.order },
-          {
-            $set: { status: 'paid' },
-            $push: {
-              statusHistory: { status: 'paid', at: nowIso, source: 'phonepe' },
-            },
-            $setOnInsert: { createdAtIso: nowIso },
-          },
-        );
-        updatedOrder = await Order.findById(payment.order);
+        const paidOrder = await markOrderPaidIfPayable(payment.order, nowIso, 'phonepe', payment.paymentMethod || 'phonepe');
+        updatedOrder = paidOrder || (await Order.findById(payment.order));
       } else if (payment.metadata && payment.metadata.orderData) {
+        // Atomic claim — only one concurrent completion path creates the order.
+        const claimed = await claimOrderCreation(payment._id);
+        if (!claimed) {
+          // Another path (verify/webhook/retry) is creating or already created it.
+          const fresh = await Payment.findById(payment._id).lean();
+          if (fresh && fresh.order) {
+            updatedOrder = await Order.findById(fresh.order);
+            if (updatedOrder && effectiveStatus === 'completed') {
+              await markOrderPaidIfPayable(fresh.order, nowIso, 'phonepe', payment.paymentMethod || 'phonepe');
+            }
+          }
+          return res.status(200).json({ ok: true, received: true, updated: true, orderCreation: 'in_progress' });
+        }
+        try {
         const orderData = payment.metadata.orderData;
         const part = Math.random().toString(16).slice(2, 8).toUpperCase();
         const orderNumber = `ORD-${Date.now().toString().slice(-6)}-${part}`;
@@ -1065,13 +1178,20 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
           statusTimestamps: { paid: nowIso },
         });
 
-        await Payment.updateOne({ _id: payment._id }, { $set: { order: createdOrder._id } });
+        await Payment.updateOne(
+          { _id: payment._id },
+          { $set: { order: createdOrder._id }, $unset: { orderClaimAt: '' } },
+        );
         updatedOrder = createdOrder;
+        } catch (e) {
+          await releaseOrderClaim(payment._id);
+          throw e;
+        }
       }
     }
 
     // Deduct stock (idempotent) when order is paid
-    if (nextStatus === 'completed' && updatedOrder) {
+    if (effectiveStatus === 'completed' && updatedOrder) {
       try {
         const ordersCollection = db.collection('orders');
         const lock = await ordersCollection.findOneAndUpdate(
@@ -1103,29 +1223,18 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
       }
     }
 
-    // Create shipping order in Shiprocket after payment success
+    // Create shipping order in Shiprocket after payment success (idempotent).
+    // Skipped entirely in manual fulfillment mode — admin creates it.
     let shiprocketResult = null;
-    if (nextStatus === 'completed' && updatedOrder) {
+    const { isAutoShipmentCreationEnabled } = require('../services/shiprocket.service');
+    if (effectiveStatus === 'completed' && updatedOrder && isAutoShipmentCreationEnabled()) {
       try {
-        const { createShipmentForOrder } = require('../services/shiprocket.service');
-        shiprocketResult = await createShipmentForOrder(updatedOrder, { paymentMethod: 'Prepaid' });
-
-        // Store shipment details
-        const { Shipment } = require('../models/shipment');
-        await Shipment.create({
-          order: updatedOrder._id,
-          shiprocketOrderId: String(shiprocketResult?.order_id || ''),
-          shiprocketShipmentId: String(shiprocketResult?.shipment_id || ''),
-          courierId: Number(shiprocketResult?.courier_id || 0) || 0,
-          awbNumber: String(shiprocketResult?.awb_code || ''),
-          courierName: String(shiprocketResult?.courier_name || ''),
-          status: 'new',
-          trackingUrl: shiprocketResult?.tracking_url || '',
-          estimatedDelivery: shiprocketResult?.estimated_delivery_days
-            ? new Date(Date.now() + Number(shiprocketResult.estimated_delivery_days) * 24 * 60 * 60 * 1000)
-            : null,
-          eventHistory: [{ status: 'new', at: new Date(), raw: shiprocketResult }],
-        });
+        const { ensureShipmentForOrder } = require('../services/shipmentLifecycle');
+        const result = await ensureShipmentForOrder(updatedOrder, { paymentMethod: 'Prepaid' });
+        shiprocketResult = result.result;
+        if (!result.ok) {
+          throw result.error || new Error('Shiprocket shipment creation failed');
+        }
       } catch (e) {
         // Enhanced error logging for debugging
         console.error('[SHIPROCKET ERROR] Shipment creation failed:', {
@@ -1154,19 +1263,24 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
         );
         // Schedule retry via nextRetryAfter (exponential backoff)
         const { Shipment } = require('../models/shipment');
-        await Shipment.create({
-          order: updatedOrder._id,
-          shiprocketOrderId: '',
-          shiprocketShipmentId: '',
-          courierId: 0,
-          awbNumber: '',
-          courierName: '',
-          status: 'failed',
-          lastError: e.message,
-          nextRetryAfter: new Date(Date.now() + 30 * 1000), // 30 seconds // 5 minutes
-          retryCount: 1,
-          eventHistory: [{ status: 'failed', at: new Date(), raw: { error: e.message, details: e?.raw } }],
-        });
+            const { getShiprocketEnv } = require('../services/shiprocket.service');
+        const existingFailed = await Shipment.findOne({ order: updatedOrder._id }).select('_id').lean();
+        if (!existingFailed) {
+          await Shipment.create({
+            order: updatedOrder._id,
+            environment: getShiprocketEnv(),
+            shiprocketOrderId: '',
+            shiprocketShipmentId: '',
+            courierId: 0,
+            awbNumber: '',
+            courierName: '',
+            status: 'failed',
+            lastError: e.message,
+            nextRetryAfter: new Date(Date.now() + 30 * 1000), // 30 seconds
+            retryCount: 1,
+            eventHistory: [{ status: 'failed', at: new Date(), raw: { error: e.message, details: e?.raw } }],
+          });
+        }
       }
     }
 
@@ -1176,7 +1290,7 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
         id: String(payment._id),
         provider: 'phonepe',
         providerOrderId: String(payment.providerOrderId || details.merchantOrderId),
-        status: nextStatus,
+        status: effectiveStatus,
         providerStatus: details.state,
         transactionId: details.transactionId || '',
         paymentMode: details.paymentMode || '',
@@ -1188,7 +1302,7 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
       io.to('admin').emit('payment:status_changed', paymentPayload);
       io.to('admin').emit('payments:stats', await computeAdminPaymentStats(db));
 
-      if (updatedOrder && nextStatus === 'completed') {
+      if (updatedOrder && effectiveStatus === 'completed') {
         const orderPayload = {
           id: String(updatedOrder._id || payment.order || ''),
           orderNumber: String(updatedOrder.orderNumber || ''),
@@ -1217,11 +1331,11 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
     }
 
     // Emit domain events for notifications
-    if (nextStatus === 'completed' && updatedOrder) {
+    if (effectiveStatus === 'completed' && updatedOrder) {
       await updatedOrder.populate('user');
       domainEvents.emit('payment:completed', { user: updatedOrder.user, order: updatedOrder, payment, io });
     }
-    if (nextStatus === 'failed' && payment.order) {
+    if (effectiveStatus === 'failed' && payment.order) {
       const orderForNotify = await Order.findById(payment.order).populate('user');
       if (orderForNotify) {
         domainEvents.emit('payment:failed', { user: orderForNotify.user, order: orderForNotify, io });
@@ -1263,6 +1377,7 @@ router.post('/create-order', authenticateToken, async (req, res) => {
 
     let orderObjectId = null;
     let orderDoc = null;
+    let serverTotals = null;
 
     if (orderId) {
       if (!mongoose.Types.ObjectId.isValid(orderId)) {
@@ -1287,23 +1402,44 @@ router.post('/create-order', authenticateToken, async (req, res) => {
         return res.status(400).json({ error: 'Invalid orderData.items (missing productId/name/price/quantity)' });
       }
 
+      // ── SERVER-AUTHORITATIVE TOTALS ──────────────────────────────────
+      // Recalculate subtotal/shipping/tax/total from database product data.
+      // Client-provided amounts are NEVER trusted for charging or order totals.
+      const rawItems = Array.isArray(orderData.items) ? orderData.items : [];
+      const itemProductIds = rawItems
+        .map((it) => String(it?.productId || '').trim())
+        .filter((id) => mongoose.Types.ObjectId.isValid(id));
+      const catalogProducts = itemProductIds.length
+        ? await ProductModel.find({ _id: { $in: itemProductIds } })
+            .select({ price: 1, shippingCharge: 1, freeShipping: 1, weight: 1, dimensions: 1, management: 1, codAvailable: 1, codCharge: 1 })
+            .lean()
+        : [];
+      const catalogById = new Map(catalogProducts.map((p) => [String(p._id), p]));
+      const unknownProduct = rawItems.some((it) => {
+        const pid = String(it?.productId || '').trim();
+        return pid && mongoose.Types.ObjectId.isValid(pid) && !catalogById.has(pid);
+      });
+      if (unknownProduct) {
+        return res.status(400).json({ error: 'Unknown product in order' });
+      }
       // For online payments (PhonePe, UPI, etc.), DON'T create order now
       // Order will be created AFTER payment success in the callback/webhook
       // Only COD orders are created immediately
       const pm = String(orderData?.paymentMethod || provider || '').trim().toLowerCase();
+      serverTotals = calculateOrderTotals(rawItems, catalogById, { isCod: pm === 'cod', taxRate: 0.18 });
       if (pm === 'cod') {
         orderDoc = await Order.create({
           user: new mongoose.Types.ObjectId(req.userId),
           orderNumber: makeOrderNumber(),
           status: 'new',
           currency: String(orderData.currency || currency || 'INR'),
-          subtotal: Number(orderData.subtotal ?? 0),
-          shipping: Number(orderData.shipping ?? 0),
-          tax: Number(orderData.tax ?? 0),
-          codCharge: Number(orderData.codCharge ?? 0),
-          total: Number(orderData.total ?? amount ?? 0),
+          subtotal: serverTotals.subtotal,
+          shipping: serverTotals.shipping,
+          tax: serverTotals.tax,
+          codCharge: serverTotals.codCharge,
+          total: serverTotals.total,
           paymentMethod: 'cod',
-          items: normalizedItems,
+          items: serverTotals.items,
           customer: orderData.customer || {},
           address: orderData.address || {},
           createdAtIso: nowIso,
@@ -1322,6 +1458,39 @@ router.post('/create-order', authenticateToken, async (req, res) => {
       // For online payments, orderObjectId remains null - order will be created after payment
     }
 
+    // ── AUTHORITATIVE CHARGE AMOUNT ────────────────────────────────────
+    // The amount sent to PhonePe MUST come from server-side calculation,
+    // never from the client request body.
+    let chargeAmount = amount;
+    if (orderDoc) {
+      chargeAmount = Math.round(Number(orderDoc.total ?? 0));
+    } else if (serverTotals) {
+      const diff = Math.abs(serverTotals.total - amount);
+      if (diff > 1) {
+        console.warn('[create-order] Client amount differs from server-calculated total:', {
+          clientAmount: amount,
+          serverTotal: serverTotals.total,
+          provider,
+        });
+      }
+      chargeAmount = Math.round(serverTotals.total);
+    }
+
+    if (provider === 'phonepe') {
+      if (!isPhonePeEnabled()) {
+        return res.status(503).json({ error: 'PhonePe payments are currently disabled' });
+      }
+      if (!isPhonePeConfigured()) {
+        return res.status(503).json({ error: 'PhonePe payment gateway is not configured' });
+      }
+      if (!Number.isFinite(chargeAmount) || chargeAmount <= 0) {
+        return res.status(400).json({ error: 'Unable to determine order total' });
+      }
+      if (chargeAmount * 100 < phonepeService.PHONEPE_MIN_AMOUNT_PAISE) {
+        return res.status(400).json({ error: 'Order amount is below the minimum supported by PhonePe' });
+      }
+    }
+
     const providerOrderId = makeProviderOrderId(provider);
 
     const payment = await Payment.create({
@@ -1329,7 +1498,7 @@ router.post('/create-order', authenticateToken, async (req, res) => {
       order: orderObjectId || undefined,
       provider,
       providerOrderId,
-      amount,
+      amount: chargeAmount,
       currency,
       status: 'pending',
       paymentMethod: provider,
@@ -1342,7 +1511,7 @@ router.post('/create-order', authenticateToken, async (req, res) => {
           state: 'INITIATED',
           at: nowIso,
           merchantOrderId: providerOrderId,
-          amount,
+          amount: chargeAmount,
         },
       ],
     });
@@ -1371,7 +1540,7 @@ router.post('/create-order', authenticateToken, async (req, res) => {
         String(process.env.PHONEPE_REDIRECT_URL || '').trim() ||
         `${req.protocol}://${req.get('host')}/`;
 
-      const amountPaise = Math.round(amount) * 100;
+      const amountPaise = Math.round(chargeAmount) * 100;
 
       const metaInfo = MetaInfo.builder().udf1(String(req.userId)).build();
       const payRequest = StandardCheckoutPayRequest.builder()
@@ -1433,7 +1602,7 @@ router.post('/create-order', authenticateToken, async (req, res) => {
         paymentId: String(payment._id),
         orderId: String(orderObjectId),
         provider,
-        amount,
+        amount: chargeAmount,
         currency,
         providerOrderId,
         status: payment.status,
@@ -1449,7 +1618,7 @@ router.post('/create-order', authenticateToken, async (req, res) => {
       paymentId: String(payment._id),
       orderId: String(orderObjectId),
       provider,
-      amount,
+      amount: chargeAmount,
       currency,
       providerOrderId,
       status: payment.status,
@@ -1487,9 +1656,11 @@ router.post('/verify', authenticateToken, async (req, res) => {
   try {
     const { paymentId } = req.body;
 
-    if (!paymentId) return res.status(400).json({ error: 'paymentId is required' });
+    if (!paymentId || !mongoose.Types.ObjectId.isValid(String(paymentId))) {
+      return res.status(400).json({ error: 'Valid paymentId is required' });
+    }
 
-    const payment = await Payment.findOne({ _id: paymentId, user: req.userId });
+    const payment = await Payment.findOne({ _id: new mongoose.Types.ObjectId(String(paymentId)), user: req.userId });
     if (!payment) {
       return res.status(404).json({ error: 'Payment not found' });
     }
@@ -1545,12 +1716,15 @@ router.post('/verify', authenticateToken, async (req, res) => {
           verifiedStatus = 'pending';
         }
 
+        // Never regress a terminal payment status on a stale provider response.
+        verifiedStatus = guardPaymentStatusRegression(payment.status, verifiedStatus);
+
         // Update payment with provider details from PhonePe verification
         const paymentUpdate = {
-          status: verifiedStatus,
           providerStatus: providerState,
           updatedAt: new Date(),
         };
+        if (verifiedStatus !== payment.status) paymentUpdate.status = verifiedStatus;
         if (verifiedStatus === 'completed') paymentUpdate.paidAtIso = payment.paidAtIso || nowIso;
         if (verifiedStatus === 'failed') paymentUpdate.failedAtIso = payment.failedAtIso || nowIso;
 
@@ -1560,12 +1734,17 @@ router.post('/verify', authenticateToken, async (req, res) => {
             $set: paymentUpdate,
             $push: {
               eventHistory: {
-                provider: 'phonepe',
-                event: 'verify',
-                state: providerState,
-                at: nowIso,
-                merchantOrderId: payment.providerOrderId,
-                raw: providerResp,
+                $each: [
+                  {
+                    provider: 'phonepe',
+                    event: 'verify',
+                    state: providerState,
+                    at: nowIso,
+                    merchantOrderId: payment.providerOrderId,
+                    raw: providerResp,
+                  },
+                ],
+                $slice: -200,
               },
             },
           },
@@ -1618,6 +1797,24 @@ router.post('/verify', authenticateToken, async (req, res) => {
         paymentId: String(payment._id),
         status: payment.status,
       });
+    }
+
+    if (!payment.order) {
+      // Atomic claim — prevents duplicate orders when /verify races the webhook.
+      const claimed = await claimOrderCreation(payment._id);
+      if (!claimed) {
+        const fresh = await Payment.findById(payment._id).lean();
+        if (fresh && fresh.order) {
+          payment.order = fresh.order;
+        } else {
+          return res.json({
+            paymentId: String(payment._id),
+            status: payment.status,
+            provider: payment.provider,
+            message: 'Order creation already in progress. Please retry.',
+          });
+        }
+      }
     }
 
     if (!payment.order) {
@@ -1700,43 +1897,31 @@ router.post('/verify', authenticateToken, async (req, res) => {
       }
     }
 
-    // Mark order as paid (for both new and existing orders)
+    // Mark order as paid (for both new and existing orders) — only from
+    // payable states; never resurrect cancelled/shipped/delivered orders.
     if (payment.order) {
-      await Order.updateOne(
-        { _id: payment.order },        {
-          $set: { status: 'paid', paymentMethod: String(payment.paymentMethod || payment.provider || 'phonepe') },
-          $setOnInsert: { createdAtIso: nowIso, 'statusTimestamps.paid': nowIso },
-          $push: { statusHistory: { status: 'paid', at: nowIso, source: 'phonepe' } },
-        },
+      await markOrderPaidIfPayable(
+        payment.order,
+        nowIso,
+        'phonepe',
+        payment.paymentMethod || payment.provider || 'phonepe',
       );
     }
 
     await payment.save();
+    await releaseOrderClaim(payment._id);
 
-    // Create Shiprocket shipment (idempotent — skip if shipment exists)
-    if (payment.order) {
+    // Create Shiprocket shipment (idempotent — skip if shipment exists).
+    // Skipped entirely in manual fulfillment mode — admin creates it.
+    const { isAutoShipmentCreationEnabled } = require('../services/shiprocket.service');
+    if (payment.order && isAutoShipmentCreationEnabled()) {
       try {
-        const { Shipment } = require('../models/shipment');
-        const existingShipment = await Shipment.findOne({ order: payment.order }).lean();
-        if (!existingShipment) {
-          const updatedOrder = await Order.findById(payment.order);
-          if (updatedOrder) {
-            const { createShipmentForOrder } = require('../services/shiprocket.service');
-            const shiprocketResult = await createShipmentForOrder(updatedOrder, { paymentMethod: 'Prepaid' });
-            await Shipment.create({
-              order: updatedOrder._id,
-              shiprocketOrderId: String(shiprocketResult?.order_id || ''),
-              shiprocketShipmentId: String(shiprocketResult?.shipment_id || ''),
-              courierId: Number(shiprocketResult?.courier_id || 0) || 0,
-              awbNumber: String(shiprocketResult?.awb_code || ''),
-              courierName: String(shiprocketResult?.courier_name || ''),
-              status: 'new',
-              trackingUrl: shiprocketResult?.tracking_url || '',
-              estimatedDelivery: shiprocketResult?.estimated_delivery_days
-                ? new Date(Date.now() + Number(shiprocketResult.estimated_delivery_days) * 24 * 60 * 60 * 1000)
-                : null,
-              eventHistory: [{ status: 'new', at: new Date(), raw: shiprocketResult }],
-            });
+        const { ensureShipmentForOrder } = require('../services/shipmentLifecycle');
+        const updatedOrder = await Order.findById(payment.order);
+        if (updatedOrder) {
+          const result = await ensureShipmentForOrder(updatedOrder, { paymentMethod: 'Prepaid' });
+          if (!result.ok) {
+            throw result.error || new Error('Shiprocket shipment creation failed');
           }
         }
       } catch (e) {
@@ -1744,10 +1929,12 @@ router.post('/verify', authenticateToken, async (req, res) => {
         // Shiprocket failure is non-fatal — order and payment are still valid
         try {
           const { Shipment } = require('../models/shipment');
+            const { getShiprocketEnv } = require('../services/shiprocket.service');
           const existing = await Shipment.findOne({ order: payment.order }).lean();
           if (!existing) {
             await Shipment.create({
               order: payment.order,
+              environment: getShiprocketEnv(),
               shiprocketOrderId: '',
               shiprocketShipmentId: '',
               courierId: 0,
@@ -1786,6 +1973,14 @@ router.post('/verify', authenticateToken, async (req, res) => {
     });
   } catch (e) {
     console.error('Verify payment error:', e);
+    try {
+      const pid = req.body && req.body.paymentId ? String(req.body.paymentId) : '';
+      if (pid && mongoose.Types.ObjectId.isValid(pid)) {
+        await releaseOrderClaim(new mongoose.Types.ObjectId(pid));
+      }
+    } catch (_e2) {
+      // best-effort
+    }
     return res.status(500).json({ error: 'Failed to verify payment' });
   }
 });
@@ -1907,3 +2102,12 @@ router.get('/:paymentId/receipt', async (req, res) => {
 });
 
 module.exports = router;
+module.exports._test = {
+  guardPaymentStatusRegression,
+  normalizePaymentStatusFromPhonePe,
+  extractPhonePeDetails,
+  markOrderPaidIfPayable,
+  claimOrderCreation,
+  releaseOrderClaim,
+  ORDER_PAYABLE_STATUSES,
+};

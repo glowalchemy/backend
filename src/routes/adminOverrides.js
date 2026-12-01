@@ -3,8 +3,6 @@ const mongoose = require('mongoose');
 const { Shipment } = require('../models/shipment');
 const { Order } = require('../models/order');
 const { Payment } = require('../models/payment');
-const { createShiprocketOrder } = require('../services/shiprocket');
-const { verifyShiprocketSignature, ensureIdempotency, logWebhookFailure } = require('../middleware/webhookSecurity');
 const { validateTransition } = require('../middleware/stateMachine');
 const domainEvents = require('../services/domainEvents');
 const { authenticateAny } = require('../middleware/authAny');
@@ -137,44 +135,23 @@ router.post('/shipments/:orderId/retry', authenticateAny, adminOnly, async (req,
       return res.status(404).json({ success: false, message: 'Shipment not found' });
     }
 
-    // State machine: allow retry from processing/pending shipment
-    try {
-      validateTransition('order', order.status, 'paid');
-      validateTransition('shipment', shipment.status, 'new');
-    } catch (e) {
-      return res.status(400).json({ success: false, message: e.message });
+    // Respect the SHIPROCKET_ENABLED master switch — same guard as
+    // /api/admin/shipping/*; disabled means zero outbound Shiprocket calls.
+    const { isShiprocketEnabled } = require('../services/shiprocket.service');
+    if (!isShiprocketEnabled()) {
+      return res.status(503).json({
+        success: false,
+        code: 'SHIPROCKET_NOT_CONFIGURED',
+        message: 'Shiprocket is disabled on the server (SHIPROCKET_ENABLED=false or missing credentials).',
+      });
     }
 
-    // Attempt Shiprocket creation
+    // Idempotent shipment creation via the lifecycle helper (claims a
+    // 'creating' slot so concurrent retries cannot duplicate Shiprocket orders).
     try {
-      const { createShipmentForOrder } = require('../services/shiprocket.service');
-      const raw = String(order?.paymentMethod || '').toLowerCase();
-      const paymentMethod = raw === 'cod' || raw === 'cash_on_delivery' ? 'COD' : 'Prepaid';
-      const shiprocketResult = await createShipmentForOrder(order, { paymentMethod });
-      if (shiprocketResult && shiprocketResult.order_id) {
-        await Shipment.updateOne(
-          { _id: shipment._id },
-          {
-            $set: {
-              shiprocketOrderId: String(shiprocketResult.order_id || ''),
-              shiprocketShipmentId: String(shiprocketResult.shipment_id || ''),
-              courierId: Number(shiprocketResult.courier_id || 0) || 0,
-              awbNumber: String(shiprocketResult.awb_code || ''),
-              courierName: String(shiprocketResult.courier_name || ''),
-              status: 'new',
-              trackingUrl: shiprocketResult.tracking_url || '',
-              estimatedDelivery: shiprocketResult.estimated_delivery_days ? new Date(Date.now() + shiprocketResult.estimated_delivery_days * 24 * 60 * 60 * 1000) : null,
-              retryCount: 0,
-              lastError: '',
-              lastRetryAt: null,
-              nextRetryAfter: null,
-              updatedAt: new Date(),
-            },
-            $push: {
-              eventHistory: { status: 'new', at: new Date(), raw: shiprocketResult },
-            },
-          }
-        );
+      const { ensureShipmentForOrder, toShiprocketPaymentMethod } = require('../services/shipmentLifecycle');
+      const result = await ensureShipmentForOrder(order, { paymentMethod: toShiprocketPaymentMethod(order) });
+      if (result.ok) {
         // Update order to paid if it was processing with pending shipment
         if (order.status === 'processing') {
           await Order.updateOne(
@@ -187,10 +164,13 @@ router.post('/shipments/:orderId/retry', authenticateAny, adminOnly, async (req,
             }
           );
         }
-        return res.json({ success: true, message: 'Shipment retry initiated', data: shiprocketResult });
-      } else {
-        throw new Error('Shiprocket API error');
+        return res.json({
+          success: true,
+          message: result.created ? 'Shipment created' : 'Shipment already exists',
+          data: { shipment: result.shipment, shiprocket: result.result },
+        });
       }
+      throw result.error || new Error('Shiprocket API error');
     } catch (e) {
       await Shipment.updateOne(
         { _id: shipment._id },
@@ -222,11 +202,32 @@ router.post('/shipments/:shipmentId/cancel', authenticateAny, adminOnly, async (
       return res.status(404).json({ success: false, message: 'Shipment not found' });
     }
 
-    // State machine: allow cancel from new/processing/failed
+    // State machine: allow cancel from non-terminal states
     try {
       validateTransition('shipment', shipment.status, 'cancelled');
     } catch (e) {
       return res.status(400).json({ success: false, message: e.message });
+    }
+
+    // Cancel at Shiprocket first when the shipment exists there — do NOT mark
+    // cancelled locally if the provider rejects the cancellation.
+    const { isShiprocketConfigured, cancelShipmentsByAwb, cancelShiprocketOrders } = require('../services/shiprocket.service');
+    let providerResult = null;
+    if (isShiprocketConfigured() && (shipment.awbNumber || shipment.shiprocketOrderId)) {
+      try {
+        if (shipment.awbNumber) {
+          providerResult = await cancelShipmentsByAwb({ awbs: [shipment.awbNumber] });
+        } else {
+          providerResult = await cancelShiprocketOrders({ ids: [shipment.shiprocketOrderId] });
+        }
+      } catch (e) {
+        console.error('Shiprocket cancel failed for shipment', shipment._id, e?.response?.data || e.message);
+        return res.status(502).json({
+          success: false,
+          message: 'Shiprocket cancellation failed — shipment was NOT marked cancelled',
+          error: e?.response?.data?.message || e.message,
+        });
+      }
     }
 
     await Shipment.updateOne(
@@ -234,7 +235,7 @@ router.post('/shipments/:shipmentId/cancel', authenticateAny, adminOnly, async (
       {
         $set: { status: 'cancelled', cancelledAt: new Date(), updatedAt: new Date() },
         $push: {
-          eventHistory: { status: 'cancelled', at: new Date(), source: 'admin', raw: req.body },
+          eventHistory: { status: 'cancelled', at: new Date(), source: 'admin', raw: providerResult || { localOnly: true } },
         },
       }
     );
@@ -407,48 +408,79 @@ router.post('/payments/:paymentId/refund', authenticateAny, adminOnly, async (re
       return res.status(404).json({ success: false, message: 'Payment not found' });
     }
 
-    // State machine: allow refund from completed
-    try {
-      validateTransition('payment', payment.status, 'refunded');
-    } catch (e) {
-      return res.status(400).json({ success: false, message: e.message });
+    // Only completed payments can be refunded; track cumulative refunds.
+    if (payment.status !== 'completed') {
+      return res.status(400).json({ success: false, message: `Cannot refund payment in status '${payment.status}'` });
+    }
+    const refundAmount = Number(amount) || Number(payment.amount);
+    const alreadyRefunded = Number(payment.metadata?.refundedAmount ?? 0) || 0;
+    const remaining = Math.round((Number(payment.amount ?? 0) - alreadyRefunded) * 100) / 100;
+    if (!Number.isFinite(refundAmount) || refundAmount <= 0 || refundAmount > remaining + 0.001) {
+      return res.status(400).json({ success: false, message: `Invalid refund amount (remaining refundable: ${remaining})` });
     }
 
-    // Initiate PhonePe refund
+    // Atomic refund claim — prevents concurrent duplicate refunds.
+    const claimStaleMs = 10 * 60 * 1000;
+    const staleBefore = new Date(Date.now() - claimStaleMs).toISOString();
+    const claimed = await Payment.findOneAndUpdate(
+      {
+        _id: payment._id,
+        status: 'completed',
+        $or: [
+          { refundClaimAt: { $exists: false } },
+          { refundClaimAt: null },
+          { refundClaimAt: { $lt: staleBefore } },
+        ],
+      },
+      { $set: { refundClaimAt: new Date().toISOString() } },
+      { new: true },
+    );
+    if (!claimed) {
+      return res.status(409).json({ success: false, message: 'A refund is already in progress for this payment' });
+    }
+
+    // Initiate PhonePe refund (PG v2 SDK)
     const { initiatePhonePeRefund } = require('../services/phonepeRefund');
-    const refundResult = await initiatePhonePeRefund({
-      payment,
-      amount: Number(amount) || Number(payment.amount),
-      reason: reason || 'Admin refund',
-    });
+    let refundResult;
+    try {
+      refundResult = await initiatePhonePeRefund({
+        payment,
+        amount: refundAmount,
+        reason: reason || 'Admin refund',
+      });
+    } catch (e) {
+      await Payment.updateOne({ _id: payment._id }, { $unset: { refundClaimAt: '' } });
+      throw e;
+    }
 
     const now = new Date().toISOString();
+    const newRefundedTotal = Math.round((alreadyRefunded + refundAmount) * 100) / 100;
+    const fullyRefunded = newRefundedTotal >= Number(payment.amount ?? 0) - 0.001;
+
+    const paymentSet = {
+      'metadata.refundedAmount': newRefundedTotal,
+      updatedAt: new Date(),
+    };
+    if (fullyRefunded) {
+      paymentSet.status = 'refunded';
+      paymentSet.refundedAtIso = now;
+    }
     await Payment.updateOne(
       { _id: payment._id },
       {
-        $set: {
-          status: 'refunded',
-          refundedAtIso: now,
-          updatedAt: new Date(),
-        },
+        $set: paymentSet,
+        $unset: { refundClaimAt: '' },
         $push: {
-          eventHistory: { provider: 'phonepe', event: 'refund_initiated', state: 'PENDING', at: now, raw: refundResult },
+          eventHistory: {
+            $each: [{ provider: 'phonepe', event: 'refund_initiated', state: 'PENDING', at: now, raw: refundResult }],
+            $slice: -200,
+          },
         },
       }
     );
 
-    // Update order if needed
-    if (payment.order) {
-      await Order.updateOne(
-        { _id: payment.order },
-        {
-          $set: { status: 'refunded' },
-          $push: {
-            statusHistory: { status: 'refunded', at: now, source: 'admin_refund' },
-          },
-        }
-      );
-    }
+    // Note: Order.status enum has no 'refunded' value — refund state lives on
+    // the Payment document; order fulfillment status is left unchanged.
 
     // Emit Socket.IO events
     const io = req.app.get('io');

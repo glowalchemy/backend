@@ -1,10 +1,24 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const { authenticateAny } = require('../middleware/authAny');
 const { Shipment } = require('../models/shipment');
 const { Order } = require('../models/order');
 const { getShiprocketOrders, getValidShiprocketToken } = require('../services/shiprocketApi');
+const { isShiprocketEnabled } = require('../services/shiprocket.service');
 
 const router = express.Router();
+
+function shiprocketGuard(res) {
+  if (!isShiprocketEnabled()) {
+    res.status(503).json({
+      success: false,
+      code: 'SHIPROCKET_NOT_CONFIGURED',
+      message: 'Shiprocket is disabled on the server (SHIPROCKET_ENABLED=false or missing credentials).',
+    });
+    return false;
+  }
+  return true;
+}
 
 // Get Shiprocket orders data for admin panel
 router.get('/shiprocket-data', authenticateAny, async (req, res) => {
@@ -12,6 +26,7 @@ router.get('/shiprocket-data', authenticateAny, async (req, res) => {
     if (!req.admin) {
       return res.status(403).json({ success: false, message: 'Admin access required' });
     }
+    if (!shiprocketGuard(res)) return;
 
     const page = parseInt(req.query.page) || 0;
     const limit = parseInt(req.query.limit) || 50;
@@ -49,16 +64,16 @@ router.post('/sync-order/:orderId', authenticateAny, async (req, res) => {
     if (!req.admin) {
       return res.status(403).json({ success: false, message: 'Admin access required' });
     }
+    if (!shiprocketGuard(res)) return;
 
-    const orderId = req.params.orderId;
-    
+    const orderId = String(req.params.orderId || '').trim();
+    const orClauses = [{ shiprocketOrderId: orderId }];
+    if (mongoose.Types.ObjectId.isValid(orderId)) {
+      orClauses.push({ order: new mongoose.Types.ObjectId(orderId) });
+    }
+
     // Find shipment
-    const shipment = await Shipment.findOne({ 
-      $or: [
-        { order: orderId },
-        { shiprocketOrderId: orderId }
-      ]
-    }).populate('order');
+    const shipment = await Shipment.findOne({ $or: orClauses }).populate('order');
 
     if (!shipment) {
       return res.status(404).json({ 
@@ -67,14 +82,18 @@ router.post('/sync-order/:orderId', authenticateAny, async (req, res) => {
       });
     }
 
-    // Sync from Shiprocket API
-    const { syncOrderFromShiprocket } = require('../services/shiprocketApi');
-    const shiprocketSync = await syncOrderFromShiprocket(shipment.shiprocketOrderId);
-    
-    if (!shiprocketSync) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Failed to sync from Shiprocket' 
+    // Sync from Shiprocket API (AWB / order / shipment id aware)
+    const { syncShipmentByShiprocketId } = require('../services/shiprocketApi');
+    const shiprocketSync = await syncShipmentByShiprocketId({
+      awbNumber: shipment.awbNumber,
+      shiprocketOrderId: shipment.shiprocketOrderId,
+      shiprocketShipmentId: shipment.shiprocketShipmentId,
+    });
+
+    if (!shiprocketSync || !shiprocketSync.status) {
+      return res.status(400).json({
+        success: false,
+        message: 'Failed to sync from Shiprocket'
       });
     }
 
@@ -105,6 +124,7 @@ router.get('/shiprocket-token', authenticateAny, async (req, res) => {
     if (!req.admin) {
       return res.status(403).json({ success: false, message: 'Admin access required' });
     }
+    if (!shiprocketGuard(res)) return;
 
     const token = await getValidShiprocketToken();
     

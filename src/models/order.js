@@ -10,11 +10,16 @@ const OrderSchema = new mongoose.Schema(
       enum: ['new', 'processing', 'paid', 'paid_but_shipment_failed', 'shipped', 'delivered', 'cancelled', 'returned'],
       default: 'new',
     },
+    adminStatus: { type: String, required: false, default: '' },
     shiprocket: {
       type: {
         orderId: { type: String, required: false, default: '' },
         lastWebhookAt: { type: String, required: false, default: '' },
         lastEventId: { type: String, required: false, default: '' },
+        lastSyncAt: { type: Date, required: false, default: null },
+        lastStatus: { type: String, required: false, default: '' },
+        trackingSource: { type: String, required: false, default: '' },
+        forceSynced: { type: Boolean, required: false, default: false },
       },
       required: false,
       default: undefined,
