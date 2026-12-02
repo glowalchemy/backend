@@ -308,7 +308,7 @@ async function main() {
   });
 
   // ============ PACKAGE DATA ============
-  await check('buildPackageInfo uses real product weight/dims', async () => {
+  await check('buildPackageInfo uses real product weight/dims (qty=2, per-axis sum)', async () => {
     const p = await ProductModel.create({
       slug: `test-prod2-${Date.now()}`, name: 'Test Prod 2', sku: 'TP2', price: 100, stock: 5,
       weight: 0.25, dimensions: { length: 10, width: 8, height: 6 },
@@ -317,14 +317,144 @@ async function main() {
     const order = makeOrder({ items: [{ productId: String(p._id), name: 'Test Prod', quantity: 2, price: 100 }] });
     const info = await svc.buildPackageInfo(order);
     assert(Math.abs(info.weight - 0.5) < 0.001, `weight ${info.weight}`);
-    assert.strictEqual(info.length, 10);
-    assert.strictEqual(info.breadth, 8);
-    assert.strictEqual(info.height, 6);
+    // Conservative per-axis packing bound: dims scale with quantity.
+    assert.strictEqual(info.length, 20);
+    assert.strictEqual(info.breadth, 16);
+    assert.strictEqual(info.height, 12);
   });
 
   await check('buildPackageInfo fails clearly when data missing', async () => {
     const order = makeOrder({ items: [{ productId: '000000000000000000000000', name: 'Ghost', quantity: 1, price: 1 }] });
+    await assert.rejects(svc.buildPackageInfo(order), (e) => e.code === 'SHIPMENT_PACKAGE_INCOMPLETE' && e.statusCode === 422);
+  });
+
+  await check('buildPackageInfo rejects product with missing weight/dims', async () => {
+    const p = await ProductModel.create({
+      slug: `test-nodata-${Date.now()}`, name: 'No Data Prod', sku: 'NDP', price: 100, stock: 5,
+      createdAt: new Date(), managementUpdatedAt: new Date(), updatedAt: new Date(),
+    });
+    const order = makeOrder({ items: [{ productId: String(p._id), name: 'NoData', quantity: 1, price: 100 }] });
+    await assert.rejects(svc.buildPackageInfo(order), (e) => {
+      assert.strictEqual(e.code, 'SHIPMENT_PACKAGE_INCOMPLETE');
+      assert.strictEqual(e.statusCode, 422);
+      assert.ok(e.missing.missingWeight.length + e.missing.missingDimensions.length > 0);
+      return true;
+    });
+  });
+
+  await check('buildPackageInfo rejects mixed valid/invalid products', async () => {
+    const good = await ProductModel.create({
+      slug: `test-good-${Date.now()}`, name: 'Good', sku: 'GD', price: 100, stock: 5,
+      weight: 0.1, dimensions: { length: 5, width: 5, height: 5 },
+      createdAt: new Date(), managementUpdatedAt: new Date(), updatedAt: new Date(),
+    });
+    const bad = await ProductModel.create({
+      slug: `test-bad-${Date.now()}`, name: 'Bad', sku: 'BD', price: 100, stock: 5,
+      weight: 0.1, // weight present but NO dimensions
+      createdAt: new Date(), managementUpdatedAt: new Date(), updatedAt: new Date(),
+    });
+    const order = makeOrder({
+      items: [
+        { productId: String(good._id), name: 'Good', quantity: 1, price: 100 },
+        { productId: String(bad._id), name: 'Bad', quantity: 1, price: 100 },
+      ],
+    });
     await assert.rejects(svc.buildPackageInfo(order), (e) => e.code === 'SHIPMENT_PACKAGE_INCOMPLETE');
+  });
+
+  await check('buildPackageInfo rejects invalid quantities', async () => {
+    for (const qty of [0, -1, 1.5, 'abc', null]) {
+      const order = makeOrder({ items: [{ productId: testProductId, name: 'Serum', quantity: qty, price: 100 }] });
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(svc.buildPackageInfo(order), (e) => e.code === 'SHIPMENT_PACKAGE_INCOMPLETE', `qty=${qty} should fail`);
+    }
+  });
+
+  await check('buildPackageInfo sums dims across multiple products and quantities', async () => {
+    const p1 = await ProductModel.create({
+      slug: `test-m1-${Date.now()}`, name: 'M1', sku: 'M1', price: 100, stock: 5,
+      weight: 0.2, dimensions: { length: 10, width: 10, height: 10 },
+      createdAt: new Date(), managementUpdatedAt: new Date(), updatedAt: new Date(),
+    });
+    const p2 = await ProductModel.create({
+      slug: `test-m2-${Date.now()}`, name: 'M2', sku: 'M2', price: 100, stock: 5,
+      weight: 0.4, dimensions: { length: 20, width: 5, height: 5 },
+      createdAt: new Date(), managementUpdatedAt: new Date(), updatedAt: new Date(),
+    });
+    const order = makeOrder({
+      items: [
+        { productId: String(p1._id), name: 'M1', quantity: 2, price: 100 },  // 2 x 10x10x10
+        { productId: String(p2._id), name: 'M2', quantity: 1, price: 100 },  // 1 x 20x5x5
+      ],
+    });
+    const info = await svc.buildPackageInfo(order);
+    assert(Math.abs(info.weight - 0.8) < 0.001, `weight ${info.weight}`);
+    assert.strictEqual(info.length, 40);   // 2*10 + 1*20
+    assert.strictEqual(info.breadth, 25);  // 2*10 + 1*5
+    assert.strictEqual(info.height, 25);   // 2*10 + 1*5
+  });
+
+  await check('buildPackageInfo honors complete SHIPROCKET_PKG_* packed spec', async () => {
+    process.env.SHIPROCKET_PKG_WEIGHT = '1.5';
+    process.env.SHIPROCKET_PKG_LENGTH = '30';
+    process.env.SHIPROCKET_PKG_BREADTH = '20';
+    process.env.SHIPROCKET_PKG_HEIGHT = '10';
+    try {
+      const order = makeOrder({ items: [{ productId: '000000000000000000000000', name: 'Ghost', quantity: 1, price: 1 }] });
+      const info = await svc.buildPackageInfo(order);
+      assert.strictEqual(info.weight, 1.5);
+      assert.strictEqual(info.length, 30);
+      assert.strictEqual(info.breadth, 20);
+      assert.strictEqual(info.height, 10);
+      assert.strictEqual(info.packedFromEnv, true);
+    } finally {
+      delete process.env.SHIPROCKET_PKG_WEIGHT;
+      delete process.env.SHIPROCKET_PKG_LENGTH;
+      delete process.env.SHIPROCKET_PKG_BREADTH;
+      delete process.env.SHIPROCKET_PKG_HEIGHT;
+    }
+  });
+
+  await check('buildPackageInfo ignores partial SHIPROCKET_PKG_* spec', async () => {
+    process.env.SHIPROCKET_PKG_WEIGHT = '9.9'; // only weight — incomplete spec
+    try {
+      const order = makeOrder({ items: [{ productId: testProductId, name: 'Serum', quantity: 1, price: 100 }] });
+      const info = await svc.buildPackageInfo(order);
+      assert(Math.abs(info.weight - 0.25) < 0.001, 'partial env spec must not override product data');
+      assert.strictEqual(info.length, 10);
+    } finally {
+      delete process.env.SHIPROCKET_PKG_WEIGHT;
+    }
+  });
+
+  await check('verify script: exact prod URL + courier eligibility helpers', async () => {
+    // The script calls dotenv.config() on load — snapshot env so .env values
+    // (e.g. SHIPROCKET_ENABLED=false) don't leak into the rest of the suite.
+    const ENV_KEYS = [
+      'SHIPROCKET_ENABLED', 'SHIPROCKET_ENV', 'SHIPROCKET_SANDBOX_ENV',
+      'SHIPROCKET_SANDBOX_MONGODB_URI', 'SHIPROCKET_SANDBOX_EMAIL',
+      'SHIPROCKET_SANDBOX_PASSWORD', 'SHIPROCKET_SANDBOX_BASE_URL',
+      'SHIPROCKET_PKG_WEIGHT', 'SHIPROCKET_PKG_LENGTH',
+      'SHIPROCKET_PKG_BREADTH', 'SHIPROCKET_PKG_HEIGHT', 'NODE_ENV',
+    ];
+    const saved = {};
+    for (const k of ENV_KEYS) saved[k] = process.env[k];
+    const verify = require('./verify-shiprocket-production');
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    assert.strictEqual(verify.isExactProdUrl('https://apiv2.shiprocket.in/v1/external'), true);
+    assert.strictEqual(verify.isExactProdUrl('https://apiv2.shiprocket.in.evil.com/v1/external'), false);
+    assert.strictEqual(verify.isExactProdUrl('http://apiv2.shiprocket.in/v1/external'), false);
+    assert.strictEqual(verify.isExactProdUrl('https://api-sandbox.shiprocket.in/v1/external'), false);
+    // Prepaid: unblocked couriers eligible regardless of cod flag
+    assert.strictEqual(verify.isCourierEligible({ courier_company_id: 1, blocked: 0, cod: 0 }, 0), true);
+    assert.strictEqual(verify.isCourierEligible({ courier_company_id: 2, blocked: 1 }, 0), false);
+    // COD: requires cod=1 and unblocked
+    assert.strictEqual(verify.isCourierEligible({ courier_company_id: 3, cod: 1 }, 1), true);
+    assert.strictEqual(verify.isCourierEligible({ courier_company_id: 4, cod: 0 }, 1), false);
+    assert.strictEqual(verify.isCourierEligible({ courier_company_id: 5, cod: 1, blocked: true }, 1), false);
   });
 
   await check('invalid pincode rejected before provider call', async () => {

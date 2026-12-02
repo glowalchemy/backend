@@ -53,6 +53,18 @@ const {
 
 const PROD_HOST = 'apiv2.shiprocket.in';
 
+// Exact production endpoint check: must be HTTPS on the exact production
+// hostname — substring matches (e.g. evil-apiv2.shiprocket.in.example.com)
+// are rejected.
+function isExactProdUrl(urlString) {
+  try {
+    const u = new URL(String(urlString || ''));
+    return u.protocol === 'https:' && u.hostname === PROD_HOST;
+  } catch (_e) {
+    return false;
+  }
+}
+
 function arg(name, fallback = null) {
   const prefix = `--${name}=`;
   const hit = process.argv.find((a) => a.startsWith(prefix));
@@ -96,8 +108,8 @@ async function main() {
   }
 
   const baseUrl = getShiprocketBaseUrl();
-  const isProd = String(baseUrl).includes(PROD_HOST);
-  report('Base URL is production host', isProd, baseUrl.replace(/\/v1\/external.*$/, '/v1/external'));
+  const isProd = isExactProdUrl(baseUrl);
+  report('Base URL is exact HTTPS production endpoint', isProd, baseUrl.replace(/\/v1\/external.*$/, '/v1/external'));
   if (!isProd) return finish(1);
 
   const creds = getShiprocketCredentials();
@@ -149,12 +161,14 @@ async function main() {
       const usable = status === 2 || status === 1 || status === '2' || status === '1' || status === undefined;
       console.log(`  - "${name}" pin=${pin ? pin.slice(0, 3) + '***' : '?'} status=${a?.status ?? '?'} primary=${a?.is_primary_location ?? '?'} rto=${a?.rto_address_id ?? '-'}`);
       if (name.toLowerCase() === String(pickupLocation).toLowerCase()) {
-        pickupOk = usable;
-        const pinMatch = normalizePincode(pin) === pickupPincode;
-        report(`Pickup location "${pickupLocation}" usable`, pickupOk, `status=${a?.status ?? '?'} pinMatch=${pinMatch}`);
-        if (!pinMatch) {
-          console.log(`    NOTE: dashboard pin ${pin} != SHIPROCKET_PICKUP_PINCODE ${pickupPincode}`);
-        }
+        const pin = normalizePincode(String(a?.pin_code || ''));
+        const pinMatch = Boolean(pin) && pin === pickupPincode;
+        pickupOk = usable && pinMatch;
+        report(
+          `Pickup location "${pickupLocation}" usable with matching pincode`,
+          pickupOk,
+          `status=${a?.status ?? '?'} dashboardPin=${pin ? pin.slice(0, 3) + '***' : 'none'} envPin=${pickupPincode ? pickupPincode.slice(0, 3) + '***' : 'none'} pinMatch=${pinMatch}`,
+        );
       }
     }
     if (!list.some((a) => String(a?.pickup_location || a?.name || '').toLowerCase() === String(pickupLocation).toLowerCase())) {
@@ -164,7 +178,7 @@ async function main() {
     report('Pickup location retrieval', false, `HTTP ${e?.response?.status || ''} ${e?.message || ''}`.trim());
   }
   if (!pickupOk) {
-    console.log('WARNING: pickup location not confirmed usable — do NOT create shipments yet.');
+    console.log('FAIL: pickup location/pincode not confirmed — fix SHIPROCKET_PICKUP_LOCATION / SHIPROCKET_PICKUP_PINCODE before creating shipments.');
   }
 
   // ---- 3. Courier serviceability -------------------------------------------
@@ -201,7 +215,17 @@ async function main() {
       if (list.length > 25) console.log(`  ... and ${list.length - 25} more (--json for all)`);
     }
     report('Courier serviceability returned data', true, `${list.length} available courier(s)`);
-    report('At least one serviceable courier', list.length > 0, list.length ? 'route is serviceable' : 'NO couriers — check pickup pincode, product weight, courier activation in dashboard');
+
+    // Require at least one eligible, unblocked courier for the requested
+    // payment mode — a raw courier count alone is not sufficient.
+    const eligible = list.filter((c) => isCourierEligible(c, cod));
+    report(
+      `At least one eligible unblocked courier (${cod === 1 ? 'COD' : 'prepaid'})`,
+      eligible.length > 0,
+      eligible.length
+        ? `${eligible.length} eligible of ${list.length} returned`
+        : `NONE eligible — check pickup pincode, package specs, courier activation${cod === 1 ? ' and COD availability' : ''} in dashboard`,
+    );
   } catch (e) {
     report('Courier serviceability', false, `HTTP ${e?.response?.status || ''} ${e?.response?.data?.message || e?.message || ''}`.trim());
   }
@@ -215,7 +239,21 @@ function finish(code) {
   process.exit(code);
 }
 
-main().catch((e) => {
-  console.error('Verification script error:', e?.message || e);
-  process.exit(1);
-});
+// Courier eligibility for the requested payment mode — exported for tests.
+function isCourierBlocked(c) {
+  return c?.blocked === true || Number(c?.blocked) === 1 || String(c?.blocked).toLowerCase() === 'true';
+}
+function isCourierEligible(c, cod) {
+  if (isCourierBlocked(c)) return false;
+  if (cod === 1) return Number(c?.cod) === 1;
+  return true;
+}
+
+if (require.main === module) {
+  main().catch((e) => {
+    console.error('Verification script error:', e?.message || e);
+    process.exit(1);
+  });
+}
+
+module.exports = { isExactProdUrl, isCourierBlocked, isCourierEligible, PROD_HOST };

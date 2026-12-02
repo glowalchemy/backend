@@ -66,7 +66,10 @@ router.post('/check', authenticateAny, async (req, res) => {
         const byId = new Map(products.map((p) => [String(p._id), p]));
         for (const it of rawItems) {
           const p = byId.get(String(it?.productId || '').trim());
-          const qty = Math.max(1, Number(it?.quantity ?? 1) || 1);
+          // Same strictness as buildPackageInfo: only positive integer
+          // quantities contribute to the serviceability weight estimate.
+          const qty = Number(it?.quantity);
+          if (!Number.isInteger(qty) || qty <= 0) continue;
           weightKg += (Number(p?.weight ?? 0) || 0) * qty;
         }
       }

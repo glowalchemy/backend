@@ -345,13 +345,70 @@ function getPickupLocation() {
 }
 
 /**
- * Computes package weight (kg) and dimensions (cm) for an order from the
- * product records. Products missing weight/dimension data are reported so
- * they can be configured in the admin panel; env-level package defaults act
- * as the business fallback and are only used when configured.
+ * Computes package weight (kg) and dimensions (cm) for an order.
+ *
+ * Data policy (fail-closed):
+ *  - If ALL FOUR SHIPROCKET_PKG_* env vars are set to positive finite values,
+ *    they are treated as a verified packed-parcel specification for the whole
+ *    order and per-item product data is not required.
+ *  - Otherwise EVERY order item must resolve to a product record with a
+ *    positive finite weight and positive finite length/width/height, and every
+ *    item must have a positive integer quantity. Any gap -> HTTP 422
+ *    SHIPMENT_PACKAGE_INCOMPLETE. Partial data is never silently accepted and
+ *    no business defaults are invented.
+ *
+ * Packing strategy (documented, conservative):
+ *  - Weight = sum(quantity_i * unit_weight_i).
+ *  - Parcel dimensions = per-axis sum of unit dimensions
+ *    (length = Σ qty*l_i, breadth = Σ qty*b_i, height = Σ qty*h_i).
+ *    This is a worst-case linear-packing bound: it is guaranteed large enough
+ *    to contain every unit regardless of arrangement, and may overestimate
+ *    versus real nesting. For high-volume SKUs whose true packed parcel is
+ *    known, set all four SHIPROCKET_PKG_* vars to the verified parcel spec.
  */
 async function buildPackageInfo(order) {
+  const declaredValue = Math.max(1, Number(order?.total || 0) || 0);
   const items = Array.isArray(order?.items) ? order.items : [];
+
+  const finitePositive = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+
+  // Verified packed-parcel override — all four values must be present;
+  // a partial env spec is ignored rather than mixed with product data.
+  const envWeight = finitePositive(process.env.SHIPROCKET_PKG_WEIGHT);
+  const envLength = finitePositive(process.env.SHIPROCKET_PKG_LENGTH);
+  const envBreadth = finitePositive(process.env.SHIPROCKET_PKG_BREADTH);
+  const envHeight = finitePositive(process.env.SHIPROCKET_PKG_HEIGHT);
+  const envPackedComplete = envWeight > 0 && envLength > 0 && envBreadth > 0 && envHeight > 0;
+
+  if (envPackedComplete) {
+    return {
+      weight: envWeight,
+      length: envLength,
+      breadth: envBreadth,
+      height: envHeight,
+      declaredValue,
+      packedFromEnv: true,
+    };
+  }
+
+  const fail = (missing) => {
+    const err = new Error(
+      `Cannot determine package data for order ${order?.orderNumber || ''}: ${missing.summary}. ` +
+      'Configure product weight/dimensions or a complete SHIPROCKET_PKG_* packed-parcel spec.',
+    );
+    err.statusCode = 422;
+    err.code = 'SHIPMENT_PACKAGE_INCOMPLETE';
+    err.missing = missing;
+    throw err;
+  };
+
+  if (!items.length) {
+    fail({ summary: 'order has no items', missingProducts: [], invalidQuantities: [], missingWeight: [], missingDimensions: [] });
+  }
+
   const productIds = items
     .map((it) => String(it?.productId || '').trim())
     .filter((id) => mongoose.Types.ObjectId.isValid(id))
@@ -364,76 +421,85 @@ async function buildPackageInfo(order) {
     : [];
   const productById = new Map(products.map((p) => [String(p._id), p]));
 
-  let totalWeightKg = 0;
-  let maxLength = 0;
-  let maxBreadth = 0;
-  let maxHeight = 0;
+  const missingProducts = [];
+  const invalidQuantities = [];
   const missingWeight = [];
-  const missingDims = [];
+  const missingDimensions = [];
+
+  let totalWeightKg = 0;
+  let parcelLength = 0;
+  let parcelBreadth = 0;
+  let parcelHeight = 0;
 
   for (const it of items) {
-    const qty = Math.max(1, Number(it?.quantity ?? 1) || 1);
     const pid = String(it?.productId || '').trim();
     const p = productById.get(pid);
     const label = String(p?.sku || p?.name || it?.name || pid || 'unknown');
 
-    const w = Number(p?.weight ?? 0) || 0;
-    if (w > 0) totalWeightKg += w * qty;
-    else missingWeight.push(label);
+    // Quantity must be a positive integer — no silent coercion.
+    const qty = Number(it?.quantity);
+    if (!Number.isInteger(qty) || qty <= 0) {
+      invalidQuantities.push({ item: label, quantity: it?.quantity });
+      continue;
+    }
+
+    if (!p) {
+      missingProducts.push(label);
+      continue;
+    }
+
+    const w = Number(p?.weight);
+    if (!(Number.isFinite(w) && w > 0)) {
+      missingWeight.push(label);
+      continue;
+    }
 
     const d = p?.dimensions || {};
-    const l = Number(d?.length ?? 0) || 0;
-    const b = Number(d?.width ?? d?.breadth ?? 0) || 0;
-    const h = Number(d?.height ?? 0) || 0;
-    if (l > 0 && b > 0 && h > 0) {
-      maxLength = Math.max(maxLength, l);
-      maxBreadth = Math.max(maxBreadth, b);
-      maxHeight = Math.max(maxHeight, h);
-    } else {
-      missingDims.push(label);
+    const l = Number(d?.length);
+    const b = Number(d?.width ?? d?.breadth);
+    const h = Number(d?.height);
+    const dimsOk = [l, b, h].every((v) => Number.isFinite(v) && v > 0);
+    if (!dimsOk) {
+      missingDimensions.push(label);
+      continue;
     }
+
+    totalWeightKg += w * qty;
+    parcelLength += l * qty;
+    parcelBreadth += b * qty;
+    parcelHeight += h * qty;
   }
 
-  // Env-configured package defaults (business-level fallback).
-  const envWeight = Number(process.env.SHIPROCKET_PKG_WEIGHT || 0) || 0;
-  const envLength = Number(process.env.SHIPROCKET_PKG_LENGTH || 0) || 0;
-  const envBreadth = Number(process.env.SHIPROCKET_PKG_BREADTH || 0) || 0;
-  const envHeight = Number(process.env.SHIPROCKET_PKG_HEIGHT || 0) || 0;
-
-  const weightKg = totalWeightKg > 0 ? totalWeightKg : envWeight;
-  const length = envLength > 0 ? envLength : maxLength;
-  const breadth = envBreadth > 0 ? envBreadth : maxBreadth;
-  const height = envHeight > 0 ? envHeight : maxHeight;
-
-  const problems = [];
-  if (weightKg <= 0) problems.push('weight');
-  if (!(length > 0 && breadth > 0 && height > 0)) problems.push('dimensions');
-
-  if (missingWeight.length || missingDims.length) {
-    console.warn('[Shiprocket] Products missing shipping data:', {
+  const anyMissing =
+    missingProducts.length || invalidQuantities.length || missingWeight.length || missingDimensions.length;
+  if (anyMissing) {
+    const parts = [];
+    if (missingProducts.length) parts.push(`${missingProducts.length} product(s) not found`);
+    if (invalidQuantities.length) parts.push(`${invalidQuantities.length} invalid quantitie(s)`);
+    if (missingWeight.length) parts.push(`${missingWeight.length} missing weight`);
+    if (missingDimensions.length) parts.push(`${missingDimensions.length} missing dimensions`);
+    console.warn('[Shiprocket] Incomplete package data:', {
       order: order?.orderNumber,
+      missingProducts: [...new Set(missingProducts)],
+      invalidQuantities,
       missingWeight: [...new Set(missingWeight)],
-      missingDimensions: [...new Set(missingDims)],
+      missingDimensions: [...new Set(missingDimensions)],
+    });
+    fail({
+      summary: parts.join(', '),
+      missingProducts: [...new Set(missingProducts)],
+      invalidQuantities,
+      missingWeight: [...new Set(missingWeight)],
+      missingDimensions: [...new Set(missingDimensions)],
     });
   }
 
-  if (problems.length) {
-    const err = new Error(
-      `Cannot determine package ${problems.join(' and ')} for order ${order?.orderNumber || ''}. ` +
-      'Configure product weight/dimensions or SHIPROCKET_PKG_* defaults.',
-    );
-    err.statusCode = 422;
-    err.code = 'SHIPMENT_PACKAGE_INCOMPLETE';
-    err.missing = { weight: [...new Set(missingWeight)], dimensions: [...new Set(missingDims)] };
-    throw err;
-  }
-
   return {
-    weight: weightKg,
-    length,
-    breadth,
-    height,
-    declaredValue: Math.max(1, Number(order?.total || 0) || 0),
+    weight: totalWeightKg,
+    length: parcelLength,
+    breadth: parcelBreadth,
+    height: parcelHeight,
+    declaredValue,
   };
 }
 
