@@ -4,11 +4,19 @@ const { Payment } = require('../models/payment');
 const { Order } = require('../models/order');
 const { UserModel } = require('../models/user');
 const { initiatePhonePeRefund } = require('../services/phonepeRefund');
+const phonepeService = require('../services/phonepe.service');
 const { validateTransition } = require('../middleware/stateMachine');
 const domainEvents = require('../services/domainEvents');
 
 async function processDueRefunds() {
   try {
+    // Fail closed before touching the database: when PhonePe is disabled or
+    // unconfigured, approved refund requests must stay queued untouched —
+    // no reads-aside mutations, no claims, no provider calls.
+    if (!phonepeService.isPhonePeEnabled() || !phonepeService.isPhonePeConfigured()) {
+      return;
+    }
+
     const db = mongoose.connection.db;
     if (!db) return;
 

@@ -156,5 +156,68 @@ test('extractPhonePeDetails parses webhook payload', () => {
   assert.strictEqual(d.transactionId, 'TXN1');
 });
 
-console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed ? 1 : 0);
+// ---------- Refund SDK disabled-mode guards (async) ----------
+(async () => {
+  const refundArgs = { providerOrderId: 'MOID_TEST', refundId: 'r_test', amountRupees: 10 };
+  const CRED_KEYS = [
+    'PHONEPE_CLIENT_ID', 'PHONEPE_CLIENT_SECRET', 'PHONEPE_CLIENT_VERSION',
+    'PHONEPE_SANDBOX_CLIENT_ID', 'PHONEPE_SANDBOX_CLIENT_SECRET', 'PHONEPE_SANDBOX_CLIENT_VERSION',
+  ];
+
+  try {
+    process.env.PHONEPE_ENABLED = 'false';
+    await assert.rejects(
+      svc.initiatePhonePeRefundSDK(refundArgs),
+      (e) => e && e.code === 'PHONEPE_DISABLED',
+    );
+    passed++;
+    console.log('  PASS initiatePhonePeRefundSDK rejects PHONEPE_DISABLED before client');
+  } catch (e) {
+    failed++;
+    console.error(`  FAIL initiatePhonePeRefundSDK disabled guard: ${e.message}`);
+  } finally {
+    delete process.env.PHONEPE_ENABLED;
+  }
+
+  const savedCreds = {};
+  for (const k of CRED_KEYS) savedCreds[k] = process.env[k];
+  try {
+    for (const k of CRED_KEYS) delete process.env[k];
+    process.env.PHONEPE_ENABLED = 'true';
+    await assert.rejects(
+      svc.initiatePhonePeRefundSDK(refundArgs),
+      (e) => e && e.code === 'PHONEPE_NOT_CONFIGURED',
+    );
+    passed++;
+    console.log('  PASS initiatePhonePeRefundSDK rejects PHONEPE_NOT_CONFIGURED before client');
+  } catch (e) {
+    failed++;
+    console.error(`  FAIL initiatePhonePeRefundSDK unconfigured guard: ${e.message}`);
+  } finally {
+    for (const k of CRED_KEYS) {
+      if (savedCreds[k] === undefined) delete process.env[k];
+      else process.env[k] = savedCreds[k];
+    }
+    process.env.PHONEPE_ENABLED = 'true';
+  }
+
+  try {
+    let clientCalled = false;
+    const origGetClient = svc.getPhonePeClient;
+    svc.getPhonePeClient = () => ({
+      refund: async () => { clientCalled = true; return { ok: true }; },
+    });
+    const res = await svc.initiatePhonePeRefundSDK(refundArgs);
+    assert.strictEqual(clientCalled, true);
+    assert.deepStrictEqual(res, { ok: true });
+    svc.getPhonePeClient = origGetClient;
+    passed++;
+    console.log('  PASS initiatePhonePeRefundSDK reaches client when enabled+configured');
+  } catch (e) {
+    failed++;
+    console.error(`  FAIL initiatePhonePeRefundSDK happy path: ${e.message}`);
+  }
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+})();

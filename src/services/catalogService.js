@@ -47,6 +47,12 @@ function toBool(value) {
 // Authoritative public visibility filter — shared by listing, counts, facets.
 // ---------------------------------------------------------------------------
 
+// QA/test product guard — there is no dedicated test flag in the schema, so
+// obvious test identifiers are excluded from public results even if a record
+// is accidentally published (status=active + visibility=public). Word/segment
+// boundaries prevent false positives like "contest" or "latest".
+const TEST_PRODUCT_RX = /(^|[-_\s])(test|qa|dummy|demo|lorem|fake)(?=[-_\s]|$)/i;
+
 function publicBaseFilter(mode) {
   const filter = {};
   if (mode !== 'admin') {
@@ -58,6 +64,12 @@ function publicBaseFilter(mode) {
       { 'management.basic.visibility': 'public' },
       { 'management.basic.visibility': { $exists: false } },
       { 'management.basic.visibility': null },
+    ];
+    filter.$nor = [
+      { name: TEST_PRODUCT_RX },
+      { slug: TEST_PRODUCT_RX },
+      { sku: TEST_PRODUCT_RX },
+      { tags: TEST_PRODUCT_RX },
     ];
   }
   return filter;
@@ -683,7 +695,7 @@ async function listPublic(req, params) {
     page: params.page, limit: params.limit, facets: params.wantFacets,
   })}`;
   const result = await cacheService.getOrSet(key, () => queryCatalog({ req, ...params }));
-  return result.value;
+  return result.value || { items: [], total: 0, totalPages: 1, page: 1, limit: 24 };
 }
 
 // ---------------------------------------------------------------------------
@@ -825,6 +837,7 @@ module.exports = {
   computeCategoryCounts,
   buildQueryFilter,
   publicBaseFilter,
+  TEST_PRODUCT_RX,
   resolveCategoryId,
   suggestForQuery,
   getPopularProducts,

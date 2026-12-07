@@ -132,6 +132,21 @@ function resetPhonePeClient() {
  * Returns the SDK response. Throws on failure.
  */
 async function initiatePhonePeRefundSDK({ providerOrderId, refundId, amountRupees }) {
+  // Central fail-closed guard: no refund may reach the provider when the
+  // integration is disabled or credentials are missing.
+  if (!isPhonePeEnabled()) {
+    const err = new Error('PhonePe is disabled (PHONEPE_ENABLED=false)');
+    err.statusCode = 503;
+    err.code = 'PHONEPE_DISABLED';
+    throw err;
+  }
+  if (!isPhonePeConfigured()) {
+    const err = new Error('PhonePe is not configured');
+    err.statusCode = 503;
+    err.code = 'PHONEPE_NOT_CONFIGURED';
+    throw err;
+  }
+
   // Call through module.exports so tests can stub getPhonePeClient.
   const client = module.exports.getPhonePeClient();
   if (typeof client.refund !== 'function') {

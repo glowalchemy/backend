@@ -265,6 +265,8 @@ router.get('/slug/:slug', async (req, res) => {
                 { 'management.basic.visibility': { $exists: false } },
                 { 'management.basic.visibility': null },
             ];
+            const rx = catalogService.TEST_PRODUCT_RX;
+            filter.$nor = [{ name: rx }, { slug: rx }, { sku: rx }, { tags: rx }];
         }
 
         const doc = await db.collection('products').findOne(filter);
@@ -780,6 +782,8 @@ router.get('/:id', async (req, res) => {
                 { 'management.basic.visibility': { $exists: false } },
                 { 'management.basic.visibility': null },
             ];
+            const rx = catalogService.TEST_PRODUCT_RX;
+            filter.$nor = [{ name: rx }, { slug: rx }, { sku: rx }, { tags: rx }];
         }
 
         const doc = await db.collection('products').findOne(filter);

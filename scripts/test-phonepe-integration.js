@@ -73,7 +73,9 @@ const { Order } = require('../src/models/order');
 const { AdminModel } = require('../src/models/admin');
 const { UserModel } = require('../src/models/user');
 const paymentsRouter = require('../src/routes/payments');
+const adminOverridesRouter = require('../src/routes/adminOverrides');
 const { reconcilePendingPayments } = require('../src/workers/paymentReconcileWorker');
+const { processDueRefunds } = require('../src/workers/refundWorker');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const USER_ID = new mongoose.Types.ObjectId().toString();
@@ -173,6 +175,7 @@ async function main() {
   app.use('/api/payments/webhook/phonepe', express.raw({ type: 'application/json' }));
   app.use(express.json());
   app.use('/api/payments', paymentsRouter);
+  app.use('/api/admin', adminOverridesRouter);
 
   server = await new Promise((resolve) => {
     const s = app.listen(0, () => resolve(s));
@@ -472,6 +475,130 @@ async function main() {
     assert.strictEqual(after.status, 'completed');
     const hist = after.eventHistory.filter((h) => h.event === 'reconcile');
     assert.ok(hist.length >= 1);
+  });
+
+  // ---------- disabled-mode refund safety ----------
+  const ENV_BACKUP = {};
+  for (const k of ['PHONEPE_ENABLED', 'PHONEPE_CLIENT_ID', 'PHONEPE_CLIENT_SECRET', 'PHONEPE_CLIENT_VERSION',
+    'PHONEPE_SANDBOX_CLIENT_ID', 'PHONEPE_SANDBOX_CLIENT_SECRET', 'PHONEPE_SANDBOX_CLIENT_VERSION']) {
+    ENV_BACKUP[k] = process.env[k];
+  }
+  const restorePhonePeEnv = () => {
+    for (const k of Object.keys(ENV_BACKUP)) {
+      if (ENV_BACKUP[k] === undefined) delete process.env[k];
+      else process.env[k] = ENV_BACKUP[k];
+    }
+  };
+
+  async function seedCompletedPayment(amount = 500) {
+    const resp = await createPhonePePayment();
+    const moid = resp.json.providerOrderId;
+    const payment = await Payment.findOne({ providerOrderId: moid });
+    await Payment.updateOne(
+      { _id: payment._id },
+      { $set: { status: 'completed', amount } },
+    );
+    return Payment.findById(payment._id);
+  }
+
+  await test('admin refund endpoint rejects 503 before DB mutation when PHONEPE_ENABLED=false', async () => {
+    const payment = await seedCompletedPayment();
+    const refundsBefore = refundRequests.length;
+    process.env.PHONEPE_ENABLED = 'false';
+    try {
+      const r = await api('POST', `/api/admin/payments/${payment._id}/refund`, {
+        token: adminToken,
+        body: { amount: 100, reason: 'test' },
+      });
+      assert.strictEqual(r.status, 503, JSON.stringify(r.json));
+      assert.strictEqual(r.json.code, 'PHONEPE_DISABLED');
+      assert.strictEqual(refundRequests.length, refundsBefore, 'no SDK refund call');
+      const after = await Payment.findById(payment._id);
+      assert.strictEqual(after.status, 'completed');
+      assert.ok(!after.refundClaimAt, 'no refund claim acquired');
+      assert.strictEqual(Number(after.metadata?.refundedAmount ?? 0), 0);
+    } finally {
+      restorePhonePeEnv();
+    }
+  });
+
+  await test('admin refund endpoint rejects 503 when PhonePe credentials missing', async () => {
+    const payment = await seedCompletedPayment();
+    const refundsBefore = refundRequests.length;
+    process.env.PHONEPE_ENABLED = 'true';
+    delete process.env.PHONEPE_CLIENT_ID;
+    delete process.env.PHONEPE_CLIENT_SECRET;
+    delete process.env.PHONEPE_CLIENT_VERSION;
+    delete process.env.PHONEPE_SANDBOX_CLIENT_ID;
+    delete process.env.PHONEPE_SANDBOX_CLIENT_SECRET;
+    delete process.env.PHONEPE_SANDBOX_CLIENT_VERSION;
+    try {
+      const r = await api('POST', `/api/admin/payments/${payment._id}/refund`, {
+        token: adminToken,
+        body: { amount: 100 },
+      });
+      assert.strictEqual(r.status, 503, JSON.stringify(r.json));
+      assert.strictEqual(r.json.code, 'PHONEPE_NOT_CONFIGURED');
+      assert.strictEqual(refundRequests.length, refundsBefore);
+      const after = await Payment.findById(payment._id);
+      assert.strictEqual(after.status, 'completed');
+      assert.ok(!after.refundClaimAt);
+    } finally {
+      restorePhonePeEnv();
+    }
+  });
+
+  await test('refund worker skips entirely when disabled — no DB mutations, no SDK calls', async () => {
+    const payment = await seedCompletedPayment();
+    const reqId = new mongoose.Types.ObjectId();
+    await db.collection('refund_requests').insertOne({
+      _id: reqId,
+      paymentId: String(payment._id),
+      orderId: '',
+      status: 'approved',
+      refundDueAt: new Date(Date.now() - 1000).toISOString(),
+      attemptCount: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const refundsBefore = refundRequests.length;
+    process.env.PHONEPE_ENABLED = 'false';
+    try {
+      await processDueRefunds();
+      const afterPay = await Payment.findById(payment._id);
+      assert.strictEqual(afterPay.status, 'completed');
+      assert.ok(!afterPay.refundClaimAt);
+      assert.strictEqual(Number(afterPay.metadata?.refundedAmount ?? 0), 0);
+      const reqAfter = await db.collection('refund_requests').findOne({ _id: reqId });
+      assert.strictEqual(reqAfter.status, 'approved', 'request stays queued');
+      assert.strictEqual(reqAfter.attemptCount, 0);
+      assert.strictEqual(refundRequests.length, refundsBefore, 'no SDK refund call');
+    } finally {
+      restorePhonePeEnv();
+    }
+  });
+
+  await test('refund worker processes queued request once re-enabled (guard is not a permanent skip)', async () => {
+    const payment = await Payment.findOne({ status: 'completed' });
+    assert.ok(payment, 'need a completed payment fixture');
+    const reqId = new mongoose.Types.ObjectId();
+    await db.collection('refund_requests').insertOne({
+      _id: reqId,
+      paymentId: String(payment._id),
+      orderId: '',
+      status: 'approved',
+      refundDueAt: new Date(Date.now() - 1000).toISOString(),
+      attemptCount: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const refundsBefore = refundRequests.length;
+    await processDueRefunds();
+    // The earlier disabled-mode request is still queued and due — the worker
+    // drains it too, so at least one new SDK refund call is expected.
+    assert.ok(refundRequests.length > refundsBefore, 'SDK refund invoked');
+    const reqAfter = await db.collection('refund_requests').findOne({ _id: reqId });
+    assert.strictEqual(reqAfter.status, 'completed');
   });
 
   console.log(`\n${pass} passed, ${fail} failed`);

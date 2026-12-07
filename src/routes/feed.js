@@ -6,6 +6,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const { resolveAssetUrl } = require('../config/storage');
+const { TEST_PRODUCT_RX } = require('../services/catalogService');
 const router = express.Router();
 
 // Escape CSV special characters
@@ -165,7 +166,8 @@ router.get('/products.csv', async (req, res) => {
                     { visibility: { $exists: false } },
                     { 'management.basic.visibility': 'public' },
                     { 'management.basic.visibility': { $exists: false } }
-                ]
+                ],
+                $nor: [{ name: TEST_PRODUCT_RX }, { slug: TEST_PRODUCT_RX }, { sku: TEST_PRODUCT_RX }, { tags: TEST_PRODUCT_RX }]
             })
             .project({
                 _id: 1,
@@ -215,7 +217,8 @@ router.get('/products.json', async (req, res) => {
                     { visibility: { $exists: false } },
                     { 'management.basic.visibility': 'public' },
                     { 'management.basic.visibility': { $exists: false } }
-                ]
+                ],
+                $nor: [{ name: TEST_PRODUCT_RX }, { slug: TEST_PRODUCT_RX }, { sku: TEST_PRODUCT_RX }, { tags: TEST_PRODUCT_RX }]
             })
             .project({
                 _id: 1,
@@ -469,7 +472,8 @@ router.get('/products.xml', async (req, res) => {
                     { visibility: { $exists: false } },
                     { 'management.basic.visibility': 'public' },
                     { 'management.basic.visibility': { $exists: false } }
-                ]
+                ],
+                $nor: [{ name: TEST_PRODUCT_RX }, { slug: TEST_PRODUCT_RX }, { sku: TEST_PRODUCT_RX }, { tags: TEST_PRODUCT_RX }]
             })
             .project({
                 _id: 1,

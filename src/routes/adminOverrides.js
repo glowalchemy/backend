@@ -5,6 +5,7 @@ const { Order } = require('../models/order');
 const { Payment } = require('../models/payment');
 const { validateTransition } = require('../middleware/stateMachine');
 const domainEvents = require('../services/domainEvents');
+const phonepeService = require('../services/phonepe.service');
 const { authenticateAny } = require('../middleware/authAny');
 
 const router = express.Router();
@@ -401,6 +402,15 @@ router.post('/payments/:paymentId/refund', authenticateAny, adminOnly, async (re
     const { amount, reason } = req.body;
     if (!mongoose.Types.ObjectId.isValid(paymentId)) {
       return res.status(400).json({ success: false, message: 'Invalid paymentId' });
+    }
+
+    // Fail closed before any DB read or refund claim: disabled/unconfigured
+    // PhonePe must reject immediately.
+    if (!phonepeService.isPhonePeEnabled()) {
+      return res.status(503).json({ success: false, message: 'PhonePe payments are disabled', code: 'PHONEPE_DISABLED' });
+    }
+    if (!phonepeService.isPhonePeConfigured()) {
+      return res.status(503).json({ success: false, message: 'PhonePe is not configured', code: 'PHONEPE_NOT_CONFIGURED' });
     }
 
     const payment = await Payment.findById(paymentId);

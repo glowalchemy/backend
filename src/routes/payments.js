@@ -472,6 +472,9 @@ router.post('/phonepe/refund', async (req, res) => {
     if (!isPhonePeEnabled()) {
       return res.status(503).json({ success: false, message: 'PhonePe payments are disabled' });
     }
+    if (!isPhonePeConfigured()) {
+      return res.status(503).json({ success: false, message: 'PhonePe payment gateway is not configured' });
+    }
 
     const paymentId = String(req.body?.paymentId || '').trim();
     const amount = Number(req.body?.amount);
