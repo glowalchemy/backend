@@ -14,6 +14,7 @@ process.env.PHONEPE_CLIENT_VERSION = '1';
 process.env.PHONEPE_SANDBOX_CLIENT_ID = 'sandbox-client-id';
 process.env.PHONEPE_SANDBOX_CLIENT_SECRET = 'sandbox-secret';
 process.env.PHONEPE_SANDBOX_CLIENT_VERSION = '1';
+process.env.PHONEPE_SANDBOX_MONGODB_URI = 'mongodb://127.0.0.1:27017/glowalchemy_sandbox_test';
 delete process.env.NODE_ENV;
 delete process.env.PHONEPE_ALLOW_PROD_IN_DEV;
 
@@ -76,12 +77,19 @@ test('sandbox prefers PHONEPE_SANDBOX_* credentials', () => {
   assert.strictEqual(creds.clientSecret, 'sandbox-secret');
 });
 
-test('sandbox falls back to PHONEPE_CLIENT_* when sandbox vars unset', () => {
+test('sandbox NEVER falls back to PHONEPE_CLIENT_* production credentials', () => {
   delete process.env.PHONEPE_SANDBOX_CLIENT_ID;
   delete process.env.PHONEPE_SANDBOX_CLIENT_SECRET;
   delete process.env.PHONEPE_SANDBOX_CLIENT_VERSION;
   const creds = svc.getPhonePeCredentials(Env.SANDBOX);
-  assert.strictEqual(creds.clientId, 'prod-client-id');
+  assert.strictEqual(creds.clientId, '');
+  assert.strictEqual(creds.clientSecret, '');
+  assert.strictEqual(creds.clientVersion, '');
+  assert.strictEqual(svc.isPhonePeConfigured(), false);
+  // restore sandbox vars
+  process.env.PHONEPE_SANDBOX_CLIENT_ID = 'sandbox-client-id';
+  process.env.PHONEPE_SANDBOX_CLIENT_SECRET = 'sandbox-secret';
+  process.env.PHONEPE_SANDBOX_CLIENT_VERSION = '1';
 });
 
 test('production NEVER uses sandbox credentials', () => {
@@ -95,6 +103,71 @@ test('production NEVER uses sandbox credentials', () => {
   process.env.PHONEPE_SANDBOX_CLIENT_VERSION = '1';
   process.env.PHONEPE_ENV = 'UAT';
   process.env.NODE_ENV = 'test';
+});
+
+// ---------- Sandbox DB isolation ----------
+test('requiresPhonePeSandboxDb: explicit UAT requires isolation', () => {
+  process.env.PHONEPE_ENV = 'UAT';
+  process.env.NODE_ENV = 'test';
+  assert.strictEqual(svc.requiresPhonePeSandboxDb(), true);
+});
+
+test('requiresPhonePeSandboxDb: production runtime with unset PHONEPE_ENV requires isolation', () => {
+  delete process.env.PHONEPE_ENV;
+  process.env.NODE_ENV = 'production';
+  assert.strictEqual(svc.getPhonePeSdkEnv(), Env.SANDBOX);
+  assert.strictEqual(svc.requiresPhonePeSandboxDb(), true);
+  process.env.NODE_ENV = 'test';
+});
+
+test('requiresPhonePeSandboxDb: PRODUCTION env does not require sandbox DB', () => {
+  process.env.PHONEPE_ENV = 'PRODUCTION';
+  process.env.NODE_ENV = 'production';
+  assert.strictEqual(svc.requiresPhonePeSandboxDb(), false);
+  process.env.PHONEPE_ENV = 'UAT';
+  process.env.NODE_ENV = 'test';
+});
+
+test('assertPhonePeSandboxDbIsolation passes with valid sandbox URI', () => {
+  process.env.PHONEPE_ENV = 'UAT';
+  process.env.NODE_ENV = 'test';
+  process.env.PHONEPE_SANDBOX_MONGODB_URI = 'mongodb://127.0.0.1:27017/glowalchemy_sandbox_test';
+  assert.doesNotThrow(() => svc.assertPhonePeSandboxDbIsolation());
+});
+
+test('assertPhonePeSandboxDbIsolation throws when URI missing', () => {
+  const saved = process.env.PHONEPE_SANDBOX_MONGODB_URI;
+  delete process.env.PHONEPE_SANDBOX_MONGODB_URI;
+  assert.throws(
+    () => svc.assertPhonePeSandboxDbIsolation(),
+    (e) => e && e.code === 'PHONEPE_SANDBOX_DB_ISOLATION',
+  );
+  process.env.PHONEPE_SANDBOX_MONGODB_URI = saved;
+});
+
+test('assertPhonePeSandboxDbIsolation throws when URI identical to MONGODB_URI', () => {
+  const savedSandbox = process.env.PHONEPE_SANDBOX_MONGODB_URI;
+  const savedProd = process.env.MONGODB_URI;
+  process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/glowalchemy_prod';
+  process.env.PHONEPE_SANDBOX_MONGODB_URI = process.env.MONGODB_URI;
+  assert.throws(
+    () => svc.assertPhonePeSandboxDbIsolation(),
+    (e) => e && e.code === 'PHONEPE_SANDBOX_DB_ISOLATION',
+  );
+  if (savedSandbox === undefined) delete process.env.PHONEPE_SANDBOX_MONGODB_URI;
+  else process.env.PHONEPE_SANDBOX_MONGODB_URI = savedSandbox;
+  if (savedProd === undefined) delete process.env.MONGODB_URI;
+  else process.env.MONGODB_URI = savedProd;
+});
+
+test('assertPhonePeSandboxDbIsolation throws when db name lacks sandbox|test', () => {
+  const saved = process.env.PHONEPE_SANDBOX_MONGODB_URI;
+  process.env.PHONEPE_SANDBOX_MONGODB_URI = 'mongodb://127.0.0.1:27017/glowalchemy_prod';
+  assert.throws(
+    () => svc.assertPhonePeSandboxDbIsolation(),
+    (e) => e && e.code === 'PHONEPE_SANDBOX_DB_ISOLATION',
+  );
+  process.env.PHONEPE_SANDBOX_MONGODB_URI = saved;
 });
 
 // ---------- isPhonePeEnabled ----------

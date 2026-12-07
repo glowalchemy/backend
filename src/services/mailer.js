@@ -34,7 +34,22 @@ function getTransport() {
   return cachedTransport;
 }
 
+// Sandbox backend instances (connected to a dedicated sandbox/test database
+// per SHIPROCKET_SANDBOX_MONGODB_URI / PHONEPE_SANDBOX_MONGODB_URI) must never
+// send real customer emails — suppress outbound mail there.
+function isSandboxInstance() {
+  try {
+    return require('./shiprocket.service').isRunningOnDedicatedSandboxDb();
+  } catch (_e) {
+    return false;
+  }
+}
+
 async function sendMail({ to, subject, html }) {
+  if (isSandboxInstance()) {
+    console.log('[mailer] suppressed on sandbox instance:', { to: String(to || '').replace(/(.{2}).*(@.*)/, '$1***$2') });
+    return { suppressed: 'sandbox_instance' };
+  }
   const from = String(process.env.MAIL_FROM || process.env.MAIL_USER || '').trim();
   if (!from) throw new Error('Missing MAIL_FROM/MAIL_USER');
 

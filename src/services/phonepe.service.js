@@ -11,12 +11,21 @@
  *   anything else (UAT/SANDBOX/unset) -> Env.SANDBOX
  *
  * Credential isolation:
- *   SANDBOX  -> PHONEPE_SANDBOX_CLIENT_ID / _SECRET / _VERSION preferred;
- *               falls back to PHONEPE_CLIENT_* (which must then hold UAT creds).
+ *   SANDBOX  -> PHONEPE_SANDBOX_CLIENT_ID / _SECRET / _VERSION ONLY.
+ *               No fallback to PHONEPE_CLIENT_* (those may hold production
+ *               credentials); missing sandbox credentials fail closed.
  *   PRODUCTION -> PHONEPE_CLIENT_* only. Sandbox credentials are never used
  *               against the production endpoint and vice versa.
+ *
+ * Sandbox database isolation:
+ *   When the resolved SDK env is SANDBOX on an explicit sandbox/UAT PHONEPE_ENV
+ *   or on a production runtime, all PhonePe payment/order/refund mutations
+ *   must run against PHONEPE_SANDBOX_MONGODB_URI (db name must contain
+ *   "sandbox" or "test" and differ from MONGODB_URI). See
+ *   assertPhonePeSandboxDbIsolation().
  */
 
+const mongoose = require('mongoose');
 const { Env, StandardCheckoutClient, RefundRequest } = require('pg-sdk-node');
 
 const PHONEPE_MIN_AMOUNT_PAISE = 100; // PhonePe minimum order amount (₹1)
@@ -27,6 +36,67 @@ function getPhonePeRawEnv() {
 
 function isPhonePeSandboxExplicit() {
   return ['UAT', 'SANDBOX', 'TEST'].includes(getPhonePeRawEnv());
+}
+
+function getPhonePeSandboxMongoUri() {
+  return String(process.env.PHONEPE_SANDBOX_MONGODB_URI || '').trim();
+}
+
+function mongoDbNameFromUri(uri) {
+  try {
+    const u = new URL(String(uri || ''));
+    return String(u.pathname || '').replace(/^\/+/, '') || '';
+  } catch {
+    return '';
+  }
+}
+
+// Sandbox/UAT PhonePe traffic must NEVER touch the production database.
+// Required whenever the resolved SDK env is SANDBOX and either PHONEPE_ENV
+// explicitly selects sandbox/UAT or the runtime is production (covers the
+// unset-PHONEPE_ENV production case, which resolves to SANDBOX).
+function requiresPhonePeSandboxDb() {
+  if (getPhonePeSdkEnv() !== Env.SANDBOX) return false;
+  const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  return isPhonePeSandboxExplicit() || nodeEnv === 'production';
+}
+
+function assertPhonePeSandboxDbIsolation() {
+  if (!requiresPhonePeSandboxDb()) return { ok: true };
+  const problems = [];
+  const sandboxUri = getPhonePeSandboxMongoUri();
+  const prodUri = String(process.env.MONGODB_URI || '').trim();
+  if (!sandboxUri) {
+    problems.push('PHONEPE_SANDBOX_MONGODB_URI is not set');
+  } else {
+    if (prodUri && sandboxUri === prodUri) {
+      problems.push('PHONEPE_SANDBOX_MONGODB_URI is identical to MONGODB_URI');
+    }
+    const expectedDb = mongoDbNameFromUri(sandboxUri);
+    if (expectedDb && !/sandbox|test/i.test(expectedDb)) {
+      problems.push(`sandbox database name "${expectedDb}" does not contain "sandbox" or "test"`);
+    }
+    if (mongoose.connection.readyState === 1) {
+      const connectedDb = String(mongoose.connection.db?.databaseName || '');
+      if (connectedDb) {
+        if (expectedDb && connectedDb !== expectedDb) {
+          problems.push(
+            `connected database "${connectedDb}" does not match sandbox URI database "${expectedDb}"`,
+          );
+        }
+        if (!/sandbox|test/i.test(connectedDb)) {
+          problems.push(`connected database "${connectedDb}" is not a sandbox/test database`);
+        }
+      }
+    }
+  }
+  if (problems.length) {
+    const err = new Error(`PhonePe sandbox DB isolation check failed: ${problems.join('; ')}`);
+    err.statusCode = 503;
+    err.code = 'PHONEPE_SANDBOX_DB_ISOLATION';
+    throw err;
+  }
+  return { ok: true };
 }
 
 function getPhonePeSdkEnv() {
@@ -68,14 +138,8 @@ function getPhonePeCredentials(resolvedEnv) {
   let clientSecret = String(process.env[`${prefix}CLIENT_SECRET`] || '').trim();
   let clientVersion = String(process.env[`${prefix}CLIENT_VERSION`] || '').trim();
 
-  // Sandbox may fall back to the primary PHONEPE_CLIENT_* vars (UAT creds).
-  // Production NEVER falls back to sandbox credentials.
-  if (isSandbox && (!clientId || !clientSecret || !clientVersion)) {
-    clientId = String(process.env.PHONEPE_CLIENT_ID || '').trim();
-    clientSecret = String(process.env.PHONEPE_CLIENT_SECRET || '').trim();
-    clientVersion = String(process.env.PHONEPE_CLIENT_VERSION || '').trim();
-  }
-
+  // Sandbox NEVER falls back to primary PHONEPE_CLIENT_* vars — those may
+  // hold production credentials. Missing sandbox credentials fail closed.
   return { clientId, clientSecret, clientVersion };
 }
 
@@ -146,6 +210,7 @@ async function initiatePhonePeRefundSDK({ providerOrderId, refundId, amountRupee
     err.code = 'PHONEPE_NOT_CONFIGURED';
     throw err;
   }
+  assertPhonePeSandboxDbIsolation();
 
   // Call through module.exports so tests can stub getPhonePeClient.
   const client = module.exports.getPhonePeClient();
@@ -170,6 +235,9 @@ module.exports = {
   isPhonePeEnabled,
   isPhonePeConfigured,
   getPhonePeCredentials,
+  getPhonePeSandboxMongoUri,
+  requiresPhonePeSandboxDb,
+  assertPhonePeSandboxDbIsolation,
   getPhonePeClient,
   resetPhonePeClient,
   initiatePhonePeRefundSDK,

@@ -163,6 +163,17 @@ class SendGridEmail extends EmailProvider {
 }
 
 // Notification service
+// Sandbox backend instances must never send real SMS/email/WhatsApp — the
+// connected-database check lives in shiprocket.service (shared sandbox-URI
+// knowledge, no circular dependency).
+function isSandboxInstance() {
+  try {
+    return require('./shiprocket.service').isRunningOnDedicatedSandboxDb();
+  } catch (_e) {
+    return false;
+  }
+}
+
 class NotificationService {
   constructor() {
     this.smsProvider = this.initSMSProvider();
@@ -194,6 +205,7 @@ class NotificationService {
   }
 
   async sendSms({ to, templateId, variables }) {
+    if (isSandboxInstance()) return { success: false, suppressed: 'sandbox_instance' };
     const templates = require('./notificationTemplates');
     const template = templates.SMS[templateId];
     if (!template) throw new Error(`SMS template ${templateId} not found`);
@@ -208,6 +220,7 @@ class NotificationService {
   }
 
   async sendEmail({ to, templateId, variables }) {
+    if (isSandboxInstance()) return { success: false, suppressed: 'sandbox_instance' };
     const templates = require('./notificationTemplates');
     const template = templates.EMAIL[templateId];
     if (!template) throw new Error(`Email template ${templateId} not found`);
@@ -222,6 +235,7 @@ class NotificationService {
   }
 
   async sendWhatsApp({ to, templateId, variables }) {
+    if (isSandboxInstance()) return { success: false, suppressed: 'sandbox_instance' };
     if (!this.whatsappProvider) return { success: false, reason: 'WhatsApp not configured' };
     const templates = require('./notificationTemplates');
     const template = templates.WHATSAPP[templateId];

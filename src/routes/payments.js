@@ -289,6 +289,23 @@ function extractPhonePeDetails(body) {
   ).trim();
   const amount = Number(firstDetail.amount ?? payload.amount ?? 0) || 0;
   const timestamp = Number(firstDetail.timestamp ?? payload.timestamp ?? 0) || 0;
+  const currency = String(firstDetail.currency || payload.currency || '').trim().toUpperCase();
+
+  // Refund events (pg.refund.completed / pg.refund.failed) carry refund
+  // details instead of paymentDetails.
+  const refundDetailsArr = Array.isArray(payload.refundDetails) ? payload.refundDetails : [];
+  const firstRefund = refundDetailsArr[0] && typeof refundDetailsArr[0] === 'object' ? refundDetailsArr[0] : {};
+  const refundSource = Object.keys(firstRefund).length ? firstRefund : payload;
+  const refundId = String(
+    refundSource.merchantRefundId ||
+      refundSource.refundId ||
+      refundSource.refund_id ||
+      payload.merchantRefundId ||
+      '',
+  ).trim();
+  const refundAmount = Number(
+    refundSource.amount ?? refundSource.refundAmount ?? payload.refundAmount ?? 0,
+  ) || 0;
 
   return {
     event,
@@ -300,6 +317,9 @@ function extractPhonePeDetails(body) {
     payerVpa,
     amount,
     timestamp,
+    currency,
+    refundId,
+    refundAmount,
     raw: root,
   };
 }
@@ -355,8 +375,16 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
     if (!merchantOrderId) {
       return res.status(400).json({ success: false, message: 'merchantOrderId is required' });
     }
+    if (!isPhonePeEnabled()) {
+      return res.status(503).json({ success: false, message: 'PhonePe payments are currently disabled' });
+    }
     if (!isPhonePeConfigured()) {
       return res.status(503).json({ success: false, message: 'PhonePe payment gateway is not configured' });
+    }
+    try {
+      phonepeService.assertPhonePeSandboxDbIsolation();
+    } catch (e) {
+      return res.status(e.statusCode || 503).json({ success: false, message: e.message, code: e.code });
     }
 
     const client = getPhonePeClient();
@@ -369,14 +397,19 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
     if (payment) {
       const nowIso = new Date().toISOString();
       const persistedStatus = guardPaymentStatusRegression(payment.status, nextStatus);
+      const { isValidTransition } = require('../middleware/stateMachine');
+      const transitionOk =
+        persistedStatus === payment.status ||
+        isValidTransition('payment', payment.status, persistedStatus);
       const set = {
         providerStatus: providerState,
         updatedAt: new Date(),
       };
-      if (persistedStatus !== payment.status) set.status = persistedStatus;
-      if (persistedStatus === 'completed') set.paidAtIso = payment.paidAtIso || nowIso;
-      if (persistedStatus === 'failed') set.failedAtIso = payment.failedAtIso || nowIso;
-      if (persistedStatus === 'refunded') set.refundedAtIso = payment.refundedAtIso || nowIso;
+      const effectiveStatus = transitionOk ? persistedStatus : payment.status;
+      if (transitionOk && persistedStatus !== payment.status) set.status = persistedStatus;
+      if (effectiveStatus === 'completed') set.paidAtIso = payment.paidAtIso || nowIso;
+      if (effectiveStatus === 'failed') set.failedAtIso = payment.failedAtIso || nowIso;
+      if (effectiveStatus === 'refunded') set.refundedAtIso = payment.refundedAtIso || nowIso;
 
       await Payment.updateOne(
         { _id: payment._id },
@@ -400,7 +433,7 @@ router.get('/phonepe/status/:merchantOrderId', authenticateToken, async (req, re
         },
       );
 
-      if (persistedStatus === 'completed' && payment.order) {
+      if (effectiveStatus === 'completed' && payment.order) {
         await markOrderPaidIfPayable(payment.order, nowIso, 'phonepe', payment.paymentMethod || 'phonepe');
 
         // Ensure Shiprocket shipment exists for paid prepaid orders (idempotent).
@@ -1004,6 +1037,23 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
     const ip = req.ip || req.connection.remoteAddress;
     const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '');
 
+    // Fail closed: callbacks must not mutate payments/orders while PhonePe
+    // is disabled.
+    if (!isPhonePeEnabled()) {
+      return res.status(503).json({ ok: false, message: 'PhonePe payments are currently disabled' });
+    }
+
+    // Sandbox/UAT traffic must never touch the production database.
+    try {
+      phonepeService.assertPhonePeSandboxDbIsolation();
+    } catch (e) {
+      return res.status(e.statusCode || 503).json({
+        ok: false,
+        message: e.message,
+        code: e.code || 'PHONEPE_SANDBOX_DB_ISOLATION',
+      });
+    }
+
     const username = String(process.env.PHONEPE_WEBHOOK_USERNAME || '').trim();
     const password = String(process.env.PHONEPE_WEBHOOK_PASSWORD || '').trim();
     if (!username || !password) {
@@ -1011,10 +1061,14 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
     }
 
     const authorization = String(req.headers.authorization || '');
+    // pg-sdk-node's validateCallback compares the Authorization header value
+    // directly against sha256(username:password) hex — strip the "SHA256 "
+    // scheme prefix PhonePe sends before handing it to the SDK.
+    const authorizationForSdk = normalizePhonePeAuthHeader(authorization);
     let body;
     try {
       const client = getPhonePeClient();
-      body = client.validateCallback(username, password, authorization, rawBody);
+      body = client.validateCallback(username, password, authorizationForSdk, rawBody);
     } catch (e) {
       const reason = e && e.message ? String(e.message) : 'Invalid Callback';
       try {
@@ -1031,17 +1085,33 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
     }
 
     const details = extractPhonePeDetails(body);
-    if (!details.merchantOrderId) {
+    const isRefundEvent =
+      details.event === 'pg.refund.completed' || details.event === 'pg.refund.failed';
+    const isOrderEvent =
+      details.event === 'checkout.order.completed' || details.event === 'checkout.order.failed';
+    if (!details.merchantOrderId && !(isRefundEvent && details.transactionId)) {
       return res.status(400).json({ ok: false, message: 'Missing merchantOrderId' });
     }
 
-    const payment = await Payment.findOne({ provider: 'phonepe', providerOrderId: details.merchantOrderId });
+    let payment = null;
+    if (details.merchantOrderId) {
+      payment = await Payment.findOne({ provider: 'phonepe', providerOrderId: details.merchantOrderId });
+    }
+    if (!payment && details.transactionId) {
+      payment = await Payment.findOne({ provider: 'phonepe', transactionId: details.transactionId });
+    }
     if (!payment) {
       return res.status(200).json({ ok: true, received: true, updated: false, message: 'Payment not found' });
     }
 
-    // 3. Idempotency: reject duplicate events using PhonePe transactionId
-    const eventId = details.transactionId || details.orderId;
+    const nowIso = new Date().toISOString();
+    // PhonePe reports amounts in paise; payment.amount is stored in rupees.
+    const expectedPaise = Math.round(Number(payment.amount ?? 0) * 100);
+
+    // 3. Idempotency: reject duplicate events using PhonePe transactionId/refundId
+    const eventId = isRefundEvent
+      ? details.refundId || details.transactionId || details.orderId
+      : details.transactionId || details.orderId;
     const idempotency = await require('../middleware/webhookSecurity').ensureIdempotency({
       db,
       collection: 'payments',
@@ -1052,33 +1122,108 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
       return res.status(200).json({ ok: true, received: true, updated: false, message: idempotency.reason, duplicate: true });
     }
 
-    const nextStatus = normalizePaymentStatusFromPhonePe(details.state);
-    const nowIso = new Date().toISOString();
+    // ── Refund lifecycle events ─────────────────────────────────────────
+    // pg.refund.completed / pg.refund.failed never create orders, deduct
+    // stock or trigger shipments — they only record the refund outcome and,
+    // once cumulative refunds cover the full amount, move a completed
+    // payment to 'refunded'.
+    if (isRefundEvent) {
+      const refundAmountPaise = Math.round(Number(details.refundAmount ?? 0));
+      const prevRefunds = Array.isArray(payment.metadata?.completedRefunds)
+        ? payment.metadata.completedRefunds
+        : [];
+      const completedRefunds =
+        details.event === 'pg.refund.completed' && refundAmountPaise > 0
+          ? [...prevRefunds, { refundId: details.refundId || '', amountPaise: refundAmountPaise, at: nowIso }]
+          : prevRefunds;
+      const refundedPaise = completedRefunds.reduce(
+        (sum, r) => sum + (Number(r?.amountPaise) || 0),
+        0,
+      );
+      const fullyRefunded = expectedPaise > 0 && refundedPaise >= expectedPaise;
 
-    // Amount verification: PhonePe reports amounts in paise; payment.amount is rupees.
-    // A mismatch means our recorded amount differs from what PhonePe processed —
-    // record it loudly but do not block (the charged amount was fixed at initiation).
-    const expectedPaise = Math.round(Number(payment.amount ?? 0) * 100);
-    const reportedPaise = Math.round(Number(details.amount ?? 0));
-    const amountMismatch = reportedPaise > 0 && Math.abs(reportedPaise - expectedPaise) > 0;
-    if (amountMismatch) {
-      console.error('[PhonePe Webhook] Amount mismatch:', {
-        merchantOrderId: details.merchantOrderId,
-        expectedPaise,
-        reportedPaise,
-      });
+      const refundSet = {
+        providerStatus: details.state || payment.providerStatus,
+        metadata: {
+          ...(payment.metadata || {}),
+          lastRefundEvent: {
+            event: details.event,
+            refundId: details.refundId || '',
+            amountPaise: refundAmountPaise || undefined,
+            at: nowIso,
+          },
+          completedRefunds,
+          ...(details.event === 'pg.refund.failed'
+            ? { lastRefundError: details.state || 'FAILED' }
+            : {}),
+        },
+        updatedAt: new Date(),
+      };
+      if (
+        details.event === 'pg.refund.completed' &&
+        fullyRefunded &&
+        payment.status === 'completed'
+      ) {
+        refundSet.status = 'refunded';
+        refundSet.refundedAtIso = payment.refundedAtIso || nowIso;
+      }
+
+      await Payment.updateOne(
+        { _id: payment._id },
+        {
+          $set: refundSet,
+          $push: {
+            eventHistory: {
+              $each: [
+                {
+                  provider: 'phonepe',
+                  event: details.event,
+                  state: details.state,
+                  at: nowIso,
+                  orderId: details.orderId,
+                  merchantOrderId: details.merchantOrderId,
+                  transactionId: details.transactionId,
+                  refundId: details.refundId,
+                  refundAmount: details.refundAmount,
+                  raw: details.raw,
+                },
+              ],
+              $slice: -200,
+            },
+          },
+        },
+      );
+      return res.status(200).json({ ok: true, received: true, updated: true, refund: true });
     }
+
+    // Order lifecycle events: checkout.order.completed / checkout.order.failed
+    // take precedence over payload.state.
+    let nextStatus = normalizePaymentStatusFromPhonePe(details.state);
+    if (isOrderEvent) {
+      nextStatus = details.event === 'checkout.order.completed' ? 'completed' : 'failed';
+    }
+
+    // ── Amount & currency verification ──────────────────────────────────
+    // A payment may only transition to 'completed' when PhonePe's reported
+    // amount (paise) exactly matches the amount recorded at initiation and
+    // any reported currency matches. Mismatches are recorded for audit but
+    // block completion — no order is created or marked paid.
+    const reportedPaise = Math.round(Number(details.amount ?? 0));
+    const reportedCurrency = String(details.currency || '').trim().toUpperCase();
+    const paymentCurrency = String(payment.currency || 'INR').trim().toUpperCase();
+    const amountMismatch = !(reportedPaise > 0) || reportedPaise !== expectedPaise;
+    const currencyMismatch = !!reportedCurrency && reportedCurrency !== paymentCurrency;
+    const verificationFailed = nextStatus === 'completed' && (amountMismatch || currencyMismatch);
 
     // Never regress terminal payment states on out-of-order/stale webhooks.
     const persistedStatus = guardPaymentStatusRegression(payment.status, nextStatus);
 
-    // State machine: validate payment status transition
-    const { validateTransition } = require('../middleware/stateMachine');
-    try {
-      validateTransition('payment', payment.status, persistedStatus);
-    } catch (e) {
-      console.error('Invalid payment transition:', e.message);
-    }
+    // State machine: reject invalid transitions safely. Same-state events
+    // (legitimate idempotent retries) always pass.
+    const { isValidTransition } = require('../middleware/stateMachine');
+    const statusChanging = persistedStatus !== payment.status;
+    const transitionValid =
+      !statusChanging || isValidTransition('payment', payment.status, persistedStatus);
 
     const historyItem = {
       provider: 'phonepe',
@@ -1092,8 +1237,39 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
       amount: details.amount,
       timestamp: details.timestamp,
       amountMismatch: amountMismatch || undefined,
+      currencyMismatch: currencyMismatch || undefined,
+      verificationFailed: verificationFailed || undefined,
+      transitionRejected: !transitionValid || undefined,
       raw: details.raw,
     };
+
+    if (verificationFailed || !transitionValid) {
+      // Record the event for audit without mutating payment status — no
+      // order creation, stock deduction or shipment may follow.
+      console.error('[PhonePe Webhook] Blocked unsafe payment update:', {
+        merchantOrderId: details.merchantOrderId,
+        reason: verificationFailed ? 'amount_or_currency_mismatch' : 'invalid_transition',
+        paymentStatus: payment.status,
+        nextStatus,
+        expectedPaise,
+        reportedPaise,
+        reportedCurrency,
+        paymentCurrency,
+      });
+      await Payment.updateOne(
+        { _id: payment._id },
+        {
+          $set: { providerStatus: details.state, updatedAt: new Date() },
+          $push: { eventHistory: { $each: [historyItem], $slice: -200 } },
+        },
+      );
+      return res.status(200).json({
+        ok: true,
+        received: true,
+        updated: false,
+        reason: verificationFailed ? 'amount_or_currency_mismatch' : 'invalid_transition',
+      });
+    }
 
     const set = {
       providerStatus: details.state,
@@ -1486,6 +1662,11 @@ router.post('/create-order', authenticateToken, async (req, res) => {
       if (!isPhonePeConfigured()) {
         return res.status(503).json({ error: 'PhonePe payment gateway is not configured' });
       }
+      try {
+        phonepeService.assertPhonePeSandboxDbIsolation();
+      } catch (e) {
+        return res.status(e.statusCode || 503).json({ error: e.message, code: e.code });
+      }
       if (!Number.isFinite(chargeAmount) || chargeAmount <= 0) {
         return res.status(400).json({ error: 'Unable to determine order total' });
       }
@@ -1722,6 +1903,37 @@ router.post('/verify', authenticateToken, async (req, res) => {
         // Never regress a terminal payment status on a stale provider response.
         verifiedStatus = guardPaymentStatusRegression(payment.status, verifiedStatus);
 
+        // Amount/currency cross-check: when the provider reports them, they
+        // must match the amount recorded at initiation before we mark paid.
+        if (verifiedStatus === 'completed') {
+          const providerAmountPaise = Math.round(
+            Number(providerResp?.amount ?? providerResp?.data?.amount ?? 0),
+          );
+          const providerCurrency = String(
+            providerResp?.currency || providerResp?.data?.currency || '',
+          ).trim().toUpperCase();
+          const expectedPaiseVerify = Math.round(Number(payment.amount ?? 0) * 100);
+          const paymentCurrencyVerify = String(payment.currency || 'INR').trim().toUpperCase();
+          if (
+            (providerAmountPaise > 0 && providerAmountPaise !== expectedPaiseVerify) ||
+            (providerCurrency && providerCurrency !== paymentCurrencyVerify)
+          ) {
+            console.error('[VERIFY] Provider amount/currency mismatch — refusing to complete:', {
+              paymentId: String(payment._id),
+              providerOrderId: payment.providerOrderId,
+              expectedPaise: expectedPaiseVerify,
+              providerAmountPaise,
+              paymentCurrency: paymentCurrencyVerify,
+              providerCurrency,
+            });
+            return res.status(409).json({
+              error: 'Payment amount verification failed. Order is not placed.',
+              paymentId: String(payment._id),
+              status: payment.status,
+            });
+          }
+        }
+
         // Update payment with provider details from PhonePe verification
         const paymentUpdate = {
           providerStatus: providerState,
@@ -1788,6 +2000,11 @@ router.post('/verify', authenticateToken, async (req, res) => {
 
     // ── PAYMENT CONFIRMED — CREATE ORDER ──────────────────────────────────
     // Only reached when PhonePe server-side verification confirms COMPLETED.
+    try {
+      phonepeService.assertPhonePeSandboxDbIsolation();
+    } catch (e) {
+      return res.status(e.statusCode || 503).json({ error: e.message, code: e.code });
+    }
 
     // Get orderData from payment metadata (stored at create-order time).
     // NEVER trust orderData from the request body — amounts must be

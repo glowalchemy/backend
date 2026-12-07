@@ -10,12 +10,14 @@ const assert = require('assert');
 
 // ---------- Env (before requiring app modules) ----------
 process.env.JWT_SECRET = 'test-jwt-secret-' + 'x'.repeat(48);
-process.env.PHONEPE_CLIENT_ID = 'test-client-id';
-process.env.PHONEPE_CLIENT_SECRET = 'test-client-secret';
-process.env.PHONEPE_CLIENT_VERSION = '1';
-delete process.env.PHONEPE_SANDBOX_CLIENT_ID;
-delete process.env.PHONEPE_SANDBOX_CLIENT_SECRET;
-delete process.env.PHONEPE_SANDBOX_CLIENT_VERSION;
+// PHONEPE_ENV=UAT resolves to the SANDBOX SDK env, which reads ONLY
+// PHONEPE_SANDBOX_* credentials (no fallback to PHONEPE_CLIENT_*).
+process.env.PHONEPE_SANDBOX_CLIENT_ID = 'test-sandbox-client-id';
+process.env.PHONEPE_SANDBOX_CLIENT_SECRET = 'test-sandbox-secret';
+process.env.PHONEPE_SANDBOX_CLIENT_VERSION = '1';
+delete process.env.PHONEPE_CLIENT_ID;
+delete process.env.PHONEPE_CLIENT_SECRET;
+delete process.env.PHONEPE_CLIENT_VERSION;
 process.env.PHONEPE_ENV = 'UAT';
 process.env.PHONEPE_ENABLED = 'true';
 delete process.env.PHONEPE_ALLOW_PROD_IN_DEV;
@@ -53,8 +55,10 @@ const mockClient = {
     if (typeof validateCallbackImpl === 'function') {
       return validateCallbackImpl(username, password, authorization, rawBody);
     }
-    // Default: accept a fixed test authorization header
-    if (authorization !== 'SHA256 test-valid') {
+    // Default: accept the normalized test authorization value. The route
+    // strips the "SHA256 " scheme prefix before calling the SDK, matching
+    // pg-sdk-node's bare-hex comparison.
+    if (authorization !== 'test-valid') {
       const e = new Error('Invalid Callback');
       throw e;
     }
@@ -107,9 +111,9 @@ async function api(method, path, { body, token, raw } = {}) {
   return { status: resp.status, json };
 }
 
-function webhookPayload(merchantOrderId, state, { eventId, amountPaise } = {}) {
+function webhookPayload(merchantOrderId, state, { eventId, amountPaise, event, currency } = {}) {
   return JSON.stringify({
-    event: eventId ? `payment.${eventId}` : 'payment.success',
+    event: event || (eventId ? `payment.${eventId}` : 'payment.success'),
     payload: {
       merchantOrderId,
       state,
@@ -117,9 +121,28 @@ function webhookPayload(merchantOrderId, state, { eventId, amountPaise } = {}) {
       paymentDetails: [
         {
           amount: amountPaise,
+          currency,
           transactionId: eventId || `TXN_${merchantOrderId}`,
           paymentMode: 'UPI',
           timestamp: Date.now(),
+        },
+      ],
+    },
+  });
+}
+
+function refundWebhookPayload(merchantOrderId, { event = 'pg.refund.completed', refundId, amountPaise, transactionId } = {}) {
+  return JSON.stringify({
+    event,
+    payload: {
+      merchantOrderId,
+      state: event.endsWith('completed') ? 'COMPLETED' : 'FAILED',
+      orderId: `PP_${merchantOrderId}`,
+      refundDetails: [
+        {
+          merchantRefundId: refundId || `RFND_${Date.now()}`,
+          amount: amountPaise,
+          transactionId: transactionId || `RTXN_${refundId || Date.now()}`,
         },
       ],
     },
@@ -169,6 +192,9 @@ async function test(name, fn) {
 async function main() {
   mongo = await MongoMemoryServer.create();
   await mongoose.connect(mongo.getUri('glowalchemy_phonepe_test'));
+  // PHONEPE_ENV=UAT requires sandbox DB isolation — point the guard at the
+  // in-memory test database (name contains "test", differs from MONGODB_URI).
+  process.env.PHONEPE_SANDBOX_MONGODB_URI = mongo.getUri('glowalchemy_phonepe_test');
 
   const app = express();
   // Mirror production: raw body parser for the webhook path BEFORE json parser.
@@ -340,6 +366,94 @@ async function main() {
     assert.strictEqual(wh.json.updated, false);
   });
 
+  await test('webhook returns 503 and does not mutate when PHONEPE_ENABLED=false', async () => {
+    const resp = await createPhonePePayment();
+    const moid = resp.json.providerOrderId;
+    const amountPaise = Math.round(resp.json.amount * 100);
+    process.env.PHONEPE_ENABLED = 'false';
+    try {
+      const wh = await postWebhook(webhookPayload(moid, 'COMPLETED', { amountPaise }));
+      assert.strictEqual(wh.status, 503);
+      const payment = await Payment.findOne({ providerOrderId: moid });
+      assert.strictEqual(payment.status, 'pending');
+      assert.ok(!payment.order, 'no order may be created while disabled');
+    } finally {
+      process.env.PHONEPE_ENABLED = 'true';
+    }
+  });
+
+  await test('webhook COMPLETED with mismatched amount is blocked', async () => {
+    const resp = await createPhonePePayment();
+    const moid = resp.json.providerOrderId;
+    const wrongPaise = Math.round(resp.json.amount * 100) + 100;
+    const wh = await postWebhook(webhookPayload(moid, 'COMPLETED', { amountPaise: wrongPaise }));
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    assert.strictEqual(wh.json.updated, false);
+    assert.strictEqual(wh.json.reason, 'amount_or_currency_mismatch');
+    const payment = await Payment.findOne({ providerOrderId: moid });
+    assert.strictEqual(payment.status, 'pending', 'payment must not complete on amount mismatch');
+    assert.ok(!payment.order, 'no order may be created on amount mismatch');
+    const hist = payment.eventHistory.filter((h) => h.verificationFailed);
+    assert.ok(hist.length >= 1, 'mismatch recorded in eventHistory');
+  });
+
+  await test('webhook COMPLETED with mismatched currency is blocked', async () => {
+    const resp = await createPhonePePayment();
+    const moid = resp.json.providerOrderId;
+    const amountPaise = Math.round(resp.json.amount * 100);
+    const wh = await postWebhook(
+      webhookPayload(moid, 'COMPLETED', { amountPaise, currency: 'USD' }),
+    );
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    assert.strictEqual(wh.json.updated, false);
+    assert.strictEqual(wh.json.reason, 'amount_or_currency_mismatch');
+    const payment = await Payment.findOne({ providerOrderId: moid });
+    assert.strictEqual(payment.status, 'pending');
+    assert.ok(!payment.order);
+  });
+
+  await test('webhook COMPLETED on a failed payment is rejected as invalid transition', async () => {
+    const resp = await createPhonePePayment();
+    const moid = resp.json.providerOrderId;
+    const payment = await Payment.findOne({ providerOrderId: moid });
+    await Payment.updateOne({ _id: payment._id }, { $set: { status: 'failed' } });
+    const amountPaise = Math.round(resp.json.amount * 100);
+    const wh = await postWebhook(webhookPayload(moid, 'COMPLETED', { amountPaise }));
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    assert.strictEqual(wh.json.updated, false);
+    assert.strictEqual(wh.json.reason, 'invalid_transition');
+    const after = await Payment.findById(payment._id);
+    assert.strictEqual(after.status, 'failed', 'failed payment must not be resurrected');
+    assert.ok(!after.order);
+  });
+
+  await test('checkout.order.completed event completes the payment', async () => {
+    const resp = await createPhonePePayment();
+    const moid = resp.json.providerOrderId;
+    const amountPaise = Math.round(resp.json.amount * 100);
+    const wh = await postWebhook(
+      webhookPayload(moid, 'COMPLETED', { amountPaise, event: 'checkout.order.completed' }),
+    );
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    assert.strictEqual(wh.json.updated, true);
+    const payment = await Payment.findOne({ providerOrderId: moid });
+    assert.strictEqual(payment.status, 'completed');
+    assert.ok(payment.order);
+  });
+
+  await test('checkout.order.failed event fails the payment without order', async () => {
+    const resp = await createPhonePePayment();
+    const moid = resp.json.providerOrderId;
+    const amountPaise = Math.round(resp.json.amount * 100);
+    const wh = await postWebhook(
+      webhookPayload(moid, 'FAILED', { amountPaise, event: 'checkout.order.failed' }),
+    );
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    const payment = await Payment.findOne({ providerOrderId: moid });
+    assert.strictEqual(payment.status, 'failed');
+    assert.ok(!payment.order);
+  });
+
   // ---------- /verify ----------
   await test('/verify creates order only after provider confirms COMPLETED', async () => {
     const resp = await createPhonePePayment();
@@ -475,6 +589,57 @@ async function main() {
     assert.strictEqual(after.status, 'completed');
     const hist = after.eventHistory.filter((h) => h.event === 'reconcile');
     assert.ok(hist.length >= 1);
+  });
+
+  // ---------- refund webhook events ----------
+  await test('pg.refund.completed records refund; full amount marks payment refunded', async () => {
+    const payment = await seedCompletedPayment(500);
+    const moid = payment.providerOrderId;
+    const wh = await postWebhook(
+      refundWebhookPayload(moid, { refundId: 'RFND_FULL', amountPaise: 50000 }),
+    );
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    assert.strictEqual(wh.json.refund, true);
+    const after = await Payment.findById(payment._id);
+    assert.strictEqual(after.status, 'refunded');
+    assert.ok(after.refundedAtIso);
+    assert.strictEqual(after.metadata.completedRefunds.length, 1);
+    assert.strictEqual(after.metadata.completedRefunds[0].refundId, 'RFND_FULL');
+    // Refund events must never create orders
+    assert.ok(!after.order);
+  });
+
+  await test('pg.refund.completed partial refund keeps payment completed', async () => {
+    const payment = await seedCompletedPayment(500);
+    const moid = payment.providerOrderId;
+    const wh = await postWebhook(
+      refundWebhookPayload(moid, { refundId: 'RFND_PART', amountPaise: 10000 }),
+    );
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    const after = await Payment.findById(payment._id);
+    assert.strictEqual(after.status, 'completed', 'partial refund must not mark refunded');
+    assert.strictEqual(after.metadata.completedRefunds.length, 1);
+  });
+
+  await test('pg.refund.failed records error without changing payment status', async () => {
+    const payment = await seedCompletedPayment(500);
+    const moid = payment.providerOrderId;
+    const wh = await postWebhook(
+      refundWebhookPayload(moid, { event: 'pg.refund.failed', refundId: 'RFND_FAIL', amountPaise: 50000 }),
+    );
+    assert.strictEqual(wh.status, 200, JSON.stringify(wh.json));
+    const after = await Payment.findById(payment._id);
+    assert.strictEqual(after.status, 'completed');
+    assert.strictEqual(after.metadata.lastRefundError, 'FAILED');
+    assert.strictEqual((after.metadata.completedRefunds || []).length, 0);
+  });
+
+  await test('pg.refund.* webhook for unknown payment returns 200 without update', async () => {
+    const wh = await postWebhook(
+      refundWebhookPayload('phonepe_nonexistent', { refundId: 'RFND_X', amountPaise: 100 }),
+    );
+    assert.strictEqual(wh.status, 200);
+    assert.strictEqual(wh.json.updated, false);
   });
 
   // ---------- disabled-mode refund safety ----------

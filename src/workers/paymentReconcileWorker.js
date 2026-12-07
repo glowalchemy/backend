@@ -32,6 +32,11 @@ const TERMINAL_STATUSES = new Set(['completed', 'refunded']);
 
 async function reconcilePendingPayments() {
   if (!phonepeService.isPhonePeEnabled() || !phonepeService.isPhonePeConfigured()) return { checked: 0 };
+  try {
+    phonepeService.assertPhonePeSandboxDbIsolation();
+  } catch (_e) {
+    return { checked: 0 };
+  }
 
   const db = mongoose.connection.db;
   if (!db) return { checked: 0 };
@@ -43,7 +48,7 @@ async function reconcilePendingPayments() {
     createdAt: { $lt: cutoff },
     'metadata.reconcileAttempts': { $not: { $gte: MAX_ATTEMPTS } },
   })
-    .select('_id providerOrderId amount status metadata')
+    .select('_id providerOrderId amount currency status metadata')
     .limit(BATCH_LIMIT)
     .lean();
 
@@ -73,16 +78,43 @@ async function reconcilePendingPayments() {
       }
 
       const nowIso = new Date().toISOString();
+
+      // Amount/currency cross-check: when the provider reports them, they
+      // must match the amount recorded at initiation before marking paid.
+      let verificationFailed = false;
+      if (nextStatus === 'completed') {
+        const providerAmountPaise = Math.round(
+          Number(resp?.amount ?? resp?.data?.amount ?? 0),
+        );
+        const providerCurrency = String(
+          resp?.currency || resp?.data?.currency || '',
+        ).trim().toUpperCase();
+        const expectedPaise = Math.round(Number(payment.amount ?? 0) * 100);
+        const paymentCurrency = String(payment.currency || 'INR').trim().toUpperCase();
+        verificationFailed =
+          (providerAmountPaise > 0 && providerAmountPaise !== expectedPaise) ||
+          (!!providerCurrency && providerCurrency !== paymentCurrency);
+        if (verificationFailed) {
+          console.error('[paymentReconcile] Amount/currency mismatch — not completing:', {
+            providerOrderId,
+            expectedPaise,
+            providerAmountPaise,
+            paymentCurrency,
+            providerCurrency,
+          });
+        }
+      }
+
       const set = {
         providerStatus: providerState,
         updatedAt: new Date(),
       };
       // Never regress a terminal status (completed/refunded) — defensive,
       // since we only query 'pending' payments this should not trigger.
-      if (!TERMINAL_STATUSES.has(String(payment.status))) {
+      if (!TERMINAL_STATUSES.has(String(payment.status)) && !verificationFailed) {
         set.status = nextStatus;
       }
-      if (nextStatus === 'completed') set.paidAtIso = nowIso;
+      if (nextStatus === 'completed' && !verificationFailed) set.paidAtIso = nowIso;
       if (nextStatus === 'failed') set.failedAtIso = nowIso;
       if (nextStatus === 'refunded') set.refundedAtIso = nowIso;
 

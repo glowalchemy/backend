@@ -1,6 +1,6 @@
 // Payment status transitions (allowed)
 const PAYMENT_TRANSITIONS = {
-  pending: ['processing', 'failed'],
+  pending: ['processing', 'completed', 'failed'],
   processing: ['completed', 'failed'],
   completed: ['refunded'],
   failed: ['pending'],

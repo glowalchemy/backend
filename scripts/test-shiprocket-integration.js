@@ -945,6 +945,43 @@ async function main() {
     assert.deepStrictEqual(assertSandboxDbIsolation(), { ok: true });
   });
 
+  await check('production Shiprocket API blocked when connected to dedicated sandbox DB', async () => {
+    const svc2 = require('../src/services/shiprocket.service');
+    try {
+      delete process.env.SHIPROCKET_ENV; // resolves to production
+      // Connected test DB is "test" — a sandbox URI naming "test" marks this
+      // instance as a dedicated sandbox instance.
+      process.env.SHIPROCKET_SANDBOX_MONGODB_URI = 'mongodb://127.0.0.1:27017/test';
+      assert.strictEqual(svc2.isRunningOnDedicatedSandboxDb(), true);
+      try {
+        await svc2.shiprocketRequest({ method: 'GET', url: 'https://example.invalid/should-not-be-called' });
+        assert.fail('should have thrown');
+      } catch (e) {
+        assert.strictEqual(e.code, 'SHIPROCKET_SANDBOX_INSTANCE');
+      }
+      // Sandbox env is unaffected by the guard.
+      process.env.SHIPROCKET_ENV = 'sandbox';
+      process.env.SHIPROCKET_SANDBOX_BASE_URL = 'https://sandbox.example.invalid';
+      // (no call made — just verifying the guard does not throw synchronously
+      // for sandbox env; actual sandbox calls remain disabled without a
+      // verified base URL)
+    } finally { restoreEnv(); }
+  });
+
+  await check('isRunningOnDedicatedSandboxDb false on non-sandbox connection', async () => {
+    const svc2 = require('../src/services/shiprocket.service');
+    const savedPhonepeUri = process.env.PHONEPE_SANDBOX_MONGODB_URI;
+    delete process.env.SHIPROCKET_SANDBOX_MONGODB_URI;
+    delete process.env.PHONEPE_SANDBOX_MONGODB_URI;
+    try {
+      // Connected db "test" matches the name pattern but no sandbox URI names
+      // it — guard stays inactive.
+      assert.strictEqual(svc2.isRunningOnDedicatedSandboxDb(), false);
+    } finally {
+      if (savedPhonepeUri !== undefined) process.env.PHONEPE_SANDBOX_MONGODB_URI = savedPhonepeUri;
+    }
+  });
+
   await mongoose.disconnect();
   await mongod.stop();
 

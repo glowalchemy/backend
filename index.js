@@ -66,19 +66,17 @@ const {
 const isShiprocketSandboxMode = getShiprocketEnv() === 'sandbox';
 const sandboxMongoUri = isShiprocketSandboxMode ? getSandboxMongoUri() : '';
 
-// PhonePe sandbox/UAT on a production runtime must also use a dedicated
-// non-production database — sandbox payments must never write to prod data.
+// PhonePe sandbox/UAT must use a dedicated non-production database whenever
+// the resolved SDK env is SANDBOX on an explicit sandbox/UAT PHONEPE_ENV or on
+// a production runtime (unset PHONEPE_ENV also resolves to SANDBOX) — sandbox
+// payments must never write to prod data.
 const {
-  getPhonePeSdkEnv: _getPhonePeSdkEnvForDb,
-  isPhonePeSandboxExplicit: _isPhonePeSandboxExplicit,
+  requiresPhonePeSandboxDb: _requiresPhonePeSandboxDb,
+  getPhonePeSandboxMongoUri: _getPhonePeSandboxMongoUri,
 } = require('./src/services/phonepe.service');
-const { Env: _PhonePeEnv } = require('pg-sdk-node');
-const isPhonePeSandboxMode =
-  _isPhonePeSandboxExplicit() &&
-  _getPhonePeSdkEnvForDb() === _PhonePeEnv.SANDBOX &&
-  String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+const isPhonePeSandboxMode = _requiresPhonePeSandboxDb();
 const phonePeSandboxMongoUri = isPhonePeSandboxMode
-  ? String(process.env.PHONEPE_SANDBOX_MONGODB_URI || '').trim()
+  ? _getPhonePeSandboxMongoUri()
   : '';
 
 let effectiveMongoUri = isShiprocketSandboxMode ? sandboxMongoUri : config.mongoUri;
@@ -97,8 +95,9 @@ if (!effectiveMongoUri) {
       ? '\n❌ SHIPROCKET_ENV=sandbox requires SHIPROCKET_SANDBOX_MONGODB_URI.\n' +
           '   Sandbox mode must use a dedicated non-production database.\n'
       : isPhonePeSandboxMode
-        ? '\n❌ PHONEPE_ENV is sandbox/UAT on a production runtime; set PHONEPE_SANDBOX_MONGODB_URI\n' +
-          '   to a dedicated non-production database, or set PHONEPE_ENV=PRODUCTION.\n'
+        ? '\n❌ PhonePe sandbox/UAT mode requires PHONEPE_SANDBOX_MONGODB_URI\n' +
+          '   pointing to a dedicated non-production database, or set\n' +
+          '   PHONEPE_ENV=PRODUCTION for live payments.\n'
         : '\n❌ Missing MONGODB_URI.\n' +
           '   Create a .env file (copy from .env.example) and set MONGODB_URI.\n',
   );
@@ -119,6 +118,17 @@ if (isPhonePeSandboxMode) {
     );
     process.exit(1);
   }
+}
+
+// If both providers are in sandbox mode they must share the same sandbox
+// database — a single mongoose connection cannot serve two different URIs.
+if (isShiprocketSandboxMode && isPhonePeSandboxMode && sandboxMongoUri !== phonePeSandboxMongoUri) {
+  console.error(
+    '\n❌ SHIPROCKET_SANDBOX_MONGODB_URI and PHONEPE_SANDBOX_MONGODB_URI differ.\n' +
+      '   Both sandbox modes share one mongoose connection; point them at the\n' +
+      '   same sandbox database or disable one sandbox mode.\n',
+  );
+  process.exit(1);
 }
 
 if (!config.isJwtSecretSecure) {

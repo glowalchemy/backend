@@ -123,6 +123,43 @@ function mongoDbNameFromUri(uri) {
 }
 
 /**
+ * True when the live mongoose connection is pointed at a dedicated sandbox
+ * database — i.e. the connected db name matches the database named in
+ * SHIPROCKET_SANDBOX_MONGODB_URI or PHONEPE_SANDBOX_MONGODB_URI. Used to
+ * suppress production side effects (live Shiprocket API calls, customer
+ * emails/SMS) on sandbox backend instances. Returns false when mongoose is
+ * not connected or no sandbox URI is configured.
+ */
+function isRunningOnDedicatedSandboxDb() {
+  if (mongoose.connection.readyState !== 1) return false;
+  const connected = String(mongoose.connection.db?.databaseName || '');
+  if (!connected || !/sandbox|test/i.test(connected)) return false;
+  const candidates = [
+    getSandboxMongoUri(),
+    String(process.env.PHONEPE_SANDBOX_MONGODB_URI || '').trim(),
+  ];
+  return candidates.some((uri) => {
+    const name = mongoDbNameFromUri(uri);
+    return !!name && name === connected;
+  });
+}
+
+/**
+ * Sandbox backend instances must never trigger real production Shiprocket
+ * API calls — throw before any outbound request (including token fetch).
+ */
+function assertProdShiprocketAllowedOnThisInstance() {
+  if (getShiprocketEnv() === 'production' && isRunningOnDedicatedSandboxDb()) {
+    const err = new Error(
+      'Shiprocket production API is disabled: this instance is connected to a dedicated sandbox database',
+    );
+    err.statusCode = 503;
+    err.code = 'SHIPROCKET_SANDBOX_INSTANCE';
+    throw err;
+  }
+}
+
+/**
  * Fail-closed sandbox DB isolation check. No-op outside sandbox mode.
  * Throws SHIPROCKET_SANDBOX_DB_ISOLATION when:
  *  - SHIPROCKET_SANDBOX_MONGODB_URI is missing or identical to MONGODB_URI
@@ -210,6 +247,7 @@ function invalidateToken() {
 }
 
 async function loginAndGetToken() {
+  assertProdShiprocketAllowedOnThisInstance();
   if (!isShiprocketConfigured()) {
     const err = new Error('Shiprocket is not configured (SHIPROCKET_EMAIL / SHIPROCKET_PASSWORD missing)');
     err.statusCode = 503;
@@ -288,6 +326,7 @@ function isAuthError(err) {
 }
 
 async function shiprocketRequest(config, { retryOnAuth = true } = {}) {
+  assertProdShiprocketAllowedOnThisInstance();
   const token = await getShiprocketToken();
 
   try {
@@ -895,6 +934,8 @@ module.exports = {
   getShiprocketCredentials,
   getSandboxMongoUri,
   assertSandboxDbIsolation,
+  isRunningOnDedicatedSandboxDb,
+  assertProdShiprocketAllowedOnThisInstance,
   isShiprocketConfigured,
   isShiprocketEnabled,
   isAutoShipmentCreationEnabled,
