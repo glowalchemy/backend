@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const { authenticateAdmin, requireAdmin } = require('../middleware/adminAuth');
 const { resolveAssetUrl } = require('../config/storage');
 const slugService = require('../services/productSlugService');
+const { mergeManagementValues } = require('../services/productManagementMerge');
 
 function sendSlugError(res, error) {
     return res.status(error.statusCode || 400).json({
@@ -247,7 +248,7 @@ router.put('/:id', authenticateAdmin, requireAdmin, async (req, res) => {
 
         const existing = await db.collection('products').findOne(
             { _id: new ObjectId(req.params.id) },
-            { projection: { slug: 1, name: 1 } },
+            { projection: { slug: 1, name: 1, management: 1 } },
         );
         if (!existing) {
             return res.status(404).json({
@@ -262,6 +263,16 @@ router.put('/:id', authenticateAdmin, requireAdmin, async (req, res) => {
         };
         delete updateData.slugGenerationMode;
         delete updateData.slugUpdatedAt;
+        delete updateData.expectedUpdatedAt;
+        delete updateData._meta;
+        delete updateData._concurrency;
+
+        // A `management` blob in the payload is merged over the stored one —
+        // never replaced — so partial updates cannot wipe nested sections,
+        // attributes, variants, media or inventory history.
+        if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'management')) {
+            updateData.management = mergeManagementValues(existing?.management, req.body.management);
+        }
 
         // Slug changes go through the centralized service: format, reserved
         // routes, global uniqueness, and historical-redirect bookkeeping.
