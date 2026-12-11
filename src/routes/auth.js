@@ -110,6 +110,18 @@ function normalizePhone(phone) {
     return digits;
 }
 
+function legacyGmailCanonical(emailLower) {
+    const at = String(emailLower || '').indexOf('@');
+    if (at <= 0) return '';
+    const local = emailLower.slice(0, at);
+    const domain = emailLower.slice(at + 1);
+    if (domain !== 'gmail.com' && domain !== 'googlemail.com') return '';
+    const withoutPlus = local.split('+')[0];
+    const withoutDots = withoutPlus.replace(/\./g, '');
+    if (!withoutDots) return '';
+    return `${withoutDots}@${domain}`;
+}
+
 function generateOtp() {
     return String(Math.floor(100000 + Math.random() * 900000));
 }
@@ -162,8 +174,14 @@ router.post('/login', [
         const phone = isEmail ? '' : normalizePhone(identifierRaw);
         const email = isEmail ? identifierLower : '';
 
-        // Find user and include password
-        const user = await UserModel.findOne(isEmail ? { email } : { phone }).select('+password');
+        // Find user and include password (with legacy Gmail dot/plus normalization fallback)
+        let user = await UserModel.findOne(isEmail ? { email } : { phone }).select('+password');
+        if (!user && isEmail) {
+            const gmailAlt = legacyGmailCanonical(email);
+            if (gmailAlt && gmailAlt !== email) {
+                user = await UserModel.findOne({ email: gmailAlt }).select('+password');
+            }
+        }
 
         if (!user) {
             return res.status(401).json({
@@ -585,17 +603,24 @@ router.post('/register', [
         .notEmpty()
         .withMessage('Please provide a valid email address')
         .isEmail()
-        .normalizeEmail(),
+        .trim()
+        .toLowerCase(),
     body('password')
         .notEmpty()
         .withMessage('Password is required')
         .isLength({ min: 6 })
         .withMessage('Password must be at least 6 characters long'),
     body('phone')
-        .optional()
+        .optional({ values: 'falsy' })
         .isString()
-        .isLength({ min: 10, max: 15 })
-        .withMessage('Phone number must be between 10 and 15 characters'),
+        .trim()
+        .custom((val) => {
+            const digits = normalizePhone(val);
+            if (!digits || digits.length < 10 || digits.length > 15) {
+                throw new Error('Phone number must be between 10 and 15 digits');
+            }
+            return true;
+        }),
     body('role').optional().isString()
 ], async (req, res) => {
     const errors = validationResult(req);
@@ -633,7 +658,7 @@ router.post('/register', [
             }
         }
 
-        // Create new user (NEVER accept role from client)
+        // Create new user (NEVER accept role from client, never mark unverified contacts as verified)
         const user = new UserModel({
             firstName,
             lastName,
@@ -642,8 +667,8 @@ router.post('/register', [
             phone,
             role: 'user',
             active: true,
-            emailVerified: true,
-            phoneVerified: Boolean(phone),
+            emailVerified: false,
+            phoneVerified: false,
         });
 
         await user.save();
@@ -663,6 +688,19 @@ router.post('/register', [
             },
         });
     } catch (error) {
+        if (error && error.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: 'User with this email or phone already exists'
+            });
+        }
+        if (error && error.name === 'ValidationError') {
+            return res.status(400).json({
+                success: false,
+                message: 'Validation failed',
+                errors: Object.values(error.errors || {}).map((e) => e.message),
+            });
+        }
         console.error('Registration error:', error);
         res.status(500).json({
             success: false,
@@ -677,7 +715,8 @@ router.post('/forgot-password', [
         .notEmpty()
         .withMessage('Please provide a valid email address')
         .isEmail()
-        .normalizeEmail(),
+        .trim()
+        .toLowerCase(),
 ], async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -694,7 +733,13 @@ router.post('/forgot-password', [
         let devResetUrl = null;
 
         // Always return success to avoid leaking whether an email exists
-        const user = await UserModel.findOne({ email }).select('+resetPasswordTokenHash +resetPasswordExpires');
+        let user = await UserModel.findOne({ email }).select('+resetPasswordTokenHash +resetPasswordExpires');
+        if (!user) {
+            const gmailAlt = legacyGmailCanonical(email);
+            if (gmailAlt && gmailAlt !== email) {
+                user = await UserModel.findOne({ email: gmailAlt }).select('+resetPasswordTokenHash +resetPasswordExpires');
+            }
+        }
         if (user) {
             const rawToken = crypto.randomBytes(32).toString('hex');
             const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -860,6 +905,29 @@ router.put('/me', auth, async (req, res) => {
         const next = {};
         for (const k of allowed) {
             if (req.body?.[k] !== undefined) next[k] = req.body[k];
+        }
+
+        if (next.phone !== undefined) {
+            const normalized = normalizePhone(next.phone);
+            if (next.phone && (!normalized || normalized.length < 10)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Phone number must be at least 10 digits',
+                });
+            }
+            if (normalized && normalized !== String(req.user.phone || '')) {
+                const dupPhone = await UserModel.findOne({ phone: normalized, _id: { $ne: req.user._id } }).select('_id').lean();
+                if (dupPhone) {
+                    return res.status(409).json({
+                        success: false,
+                        message: 'User with this phone number already exists',
+                    });
+                }
+                next.phoneVerified = false;
+            } else if (!normalized) {
+                next.phoneVerified = false;
+            }
+            next.phone = normalized;
         }
 
         if (next.bio !== undefined) {

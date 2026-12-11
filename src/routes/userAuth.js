@@ -47,7 +47,8 @@ router.post('/register', async (req, res) => {
       });
     }
 
-    if (isDisposableEmail(email)) {
+    const emailNormalized = String(email || '').trim().toLowerCase();
+    if (isDisposableEmail(emailNormalized)) {
       return res.status(400).json({
         success: false,
         error: 'Disposable/tempmail email addresses are not allowed',
@@ -55,25 +56,26 @@ router.post('/register', async (req, res) => {
     }
 
     // Check if user already exists
-    const existingUser = await UserModel.findOne({ email });
+    const existingUser = await UserModel.findOne({ email: emailNormalized });
     if (existingUser) {
-      return res.status(400).json({ 
+      return res.status(409).json({
         success: false,
-        error: 'User with this email already exists' 
+        error: 'User with this email already exists'
       });
     }
 
     // Create user (NEVER allow admin role here)
     // Password is hashed by the Mongoose pre('save') hook — do NOT hash here
     const user = new UserModel({
-      firstName,
-      lastName,
-      email,
+      firstName: String(firstName).trim(),
+      lastName: String(lastName).trim(),
+      email: emailNormalized,
       password,
-      phone,
+      phone: phone ? String(phone).trim() : '',
       role: 'user', // Force user role
       active: true,
-      emailVerified: true,
+      emailVerified: false,
+      phoneVerified: false,
     });
 
     await user.save();
@@ -101,6 +103,12 @@ router.post('/register', async (req, res) => {
       },
     });
   } catch (error) {
+    if (error && error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        error: 'User with this email already exists'
+      });
+    }
     console.error('User registration error:', error);
     res.status(500).json({ 
       success: false,
@@ -123,7 +131,8 @@ router.post('/login', async (req, res) => {
     }
 
     // Find user (include password field)
-    const user = await UserModel.findOne({ email }).select('+password');
+    const emailNormalized = String(email || '').trim().toLowerCase();
+    const user = await UserModel.findOne({ email: emailNormalized }).select('+password');
     if (!user) {
       return res.status(401).json({ 
         success: false,

@@ -131,6 +131,21 @@ if (isShiprocketSandboxMode && isPhonePeSandboxMode && sandboxMongoUri !== phone
   process.exit(1);
 }
 
+// Fail-closed: prevent accidental connection to a remote production Atlas cluster
+// when running in local development/test mode.
+if (
+  !config.isProduction &&
+  String(effectiveMongoUri).includes('mongodb+srv://') &&
+  process.env.ALLOW_PROD_DB_IN_DEV !== 'true'
+) {
+  console.error(
+    '\n❌ Refusing to connect to a remote MongoDB Atlas cluster in non-production mode.\n' +
+      '   Use `npm run dev:local` with backend/.env.local (127.0.0.1:27018),\n' +
+      '   or set ALLOW_PROD_DB_IN_DEV=true explicitly.\n',
+  );
+  process.exit(1);
+}
+
 if (!config.isJwtSecretSecure) {
   console.error(
     '\n❌ JWT_SECRET is missing or set to a known placeholder value.\n' +
@@ -276,8 +291,9 @@ app.use('/api/shipping/webhook/shiprocket', express.raw({ type: 'application/jso
 app.use('/api/shiprocket/webhook', express.raw({ type: 'application/json' }), shiprocketWebhookRouter);
 // Dynamic webhook path from env (recommended for production)
 app.use(SHIPROCKET_WEBHOOK_PATH, express.raw({ type: 'application/json' }), shiprocketWebhookRouter);
-// PhonePe webhook needs raw body for signature/authorization verification.
+// PhonePe & Direct UPI webhooks need raw body for signature/authorization verification.
 app.use('/api/payments/webhook/phonepe', express.raw({ type: 'application/json' }));
+app.use('/api/payments/webhook/direct-upi', express.raw({ type: 'application/json' }));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use('/api/admin', adminOverridesRouter);

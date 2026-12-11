@@ -19,9 +19,11 @@ dist/
 build/
 coverage/
 
-# generated uploads
+# generated uploads & local dev DB/media
 public/uploads/
 public/uploads/**
+.local-mongodb/
+.local-media/
 
 # OS / editor
 .DS_Store

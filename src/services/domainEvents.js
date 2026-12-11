@@ -17,6 +17,18 @@ class DomainEvents extends EventEmitter {
     this.bindEvents();
   }
 
+  // Structured reference attached to in-app notifications so the client can
+  // deep-link straight to the order's tracking/detail view.
+  orderMeta(order) {
+    const orderId = order?._id ? String(order._id) : '';
+    const orderNumber = String(order?.orderNumber || '');
+    return {
+      orderId,
+      orderNumber,
+      path: orderId ? `/order-tracking?id=${encodeURIComponent(orderId)}` : '/orders',
+    };
+  }
+
   async notifyRefundApproved(data) {
     const { user, order, payment, refundDueAtIso } = data;
     if (!user || !order || !payment) return;
@@ -50,6 +62,7 @@ class DomainEvents extends EventEmitter {
         message: `Your order ${String(order.orderNumber || '')} has been confirmed.`,
         type: 'order_confirmed',
         io,
+        metadata: this.orderMeta(order),
       });
     } catch (e) {
       console.error('Order confirmed in-app notification error:', e);
@@ -112,6 +125,7 @@ class DomainEvents extends EventEmitter {
         message: `Payment received for order ${String(order.orderNumber || '')}.`,
         type: 'payment_success',
         io,
+        metadata: this.orderMeta(order),
       });
     } catch (e) {
       console.error('Payment success in-app notification error:', e);
@@ -124,6 +138,7 @@ class DomainEvents extends EventEmitter {
         message: `Your order ${String(order.orderNumber || '')} has been confirmed.`,
         type: 'order_confirmed',
         io,
+        metadata: this.orderMeta(order),
       });
     } catch (e) {
       console.error('Order confirmed (via payment) in-app notification error:', e);
@@ -175,6 +190,7 @@ class DomainEvents extends EventEmitter {
         message: `Payment failed for order ${String(order.orderNumber || '')}. Please try again.`,
         type: 'payment_failed',
         io,
+        metadata: this.orderMeta(order),
       });
     } catch (e) {
       console.error('Payment failed in-app notification error:', e);
@@ -206,6 +222,7 @@ class DomainEvents extends EventEmitter {
         message: `Your order ${String(order.orderNumber || '')} has been shipped.`,
         type: 'order_shipped',
         io,
+        metadata: this.orderMeta(order),
       });
     } catch (e) {
       console.error('Order shipped in-app notification error:', e);
@@ -283,6 +300,7 @@ class DomainEvents extends EventEmitter {
         message: `Your order ${String(order.orderNumber || '')} has been delivered.`,
         type: 'order_delivered',
         io,
+        metadata: this.orderMeta(order),
       });
     } catch (e) {
       console.error('Order delivered in-app notification error:', e);
@@ -349,6 +367,7 @@ class DomainEvents extends EventEmitter {
           message: `Your order ${String(order.orderNumber || '')} has been placed.`,
           type: 'order_placed',
           io,
+          metadata: this.orderMeta(order),
         });
       }
     } catch (e) {
@@ -361,6 +380,7 @@ class DomainEvents extends EventEmitter {
         message: `New order ${String(order.orderNumber || '')} placed by ${String(order.customer?.name || '')}.`,
         type: 'new_order',
         io,
+        metadata: this.orderMeta(order),
       });
     } catch (e) {
       console.error('Order placed admin notification error:', e);
@@ -402,6 +422,7 @@ class DomainEvents extends EventEmitter {
           message: `Your order ${orderNumber} has been cancelled.`,
           type: 'order_cancelled',
           io,
+          metadata: this.orderMeta(order),
         });
       }
     } catch (e) {
@@ -415,6 +436,7 @@ class DomainEvents extends EventEmitter {
           message: `Order ${orderNumber} cancelled by ${String(order.customer?.name || '')}.`,
           type: 'order_cancelled_by_user',
           io,
+          metadata: this.orderMeta(order),
         });
       }
     } catch (e) {

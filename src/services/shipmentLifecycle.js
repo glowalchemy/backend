@@ -110,6 +110,16 @@ async function ensureShipmentForOrder(order, { paymentMethod, reconcile = true, 
     return { ok: false, created: false, shipment: null, result: null, error: new Error('Order required') };
   }
 
+  if (order.requiresManualInventoryReview) {
+    return {
+      ok: false,
+      created: false,
+      shipment: null,
+      result: null,
+      error: new Error('Order requires manual inventory review before shipment creation'),
+    };
+  }
+
   const pm = paymentMethod || toShiprocketPaymentMethod(order);
 
   const existing = await Shipment.findOne({ order: order._id });

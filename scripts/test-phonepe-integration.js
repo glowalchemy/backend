@@ -215,11 +215,11 @@ async function main() {
   productId = new mongoose.Types.ObjectId();
   await db.collection('products').insertOne({
     _id: productId,
-    name: 'Test Product',
-    slug: 'test-product',
+    name: 'Glow Serum',
+    slug: 'glow-serum',
     price: 500,
     stock: 20,
-    visibility: 'visible',
+    visibility: 'public',
     status: 'active',
   });
   const admin = await AdminModel.create({

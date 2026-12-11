@@ -6,6 +6,9 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
+    "db:local": "node scripts/start-local-db.js",
+    "sync:local-catalog": "node scripts/sync-local-catalog.js",
+    "dev:local": "node -e \"process.env.GLOWALCHEMY_LOCAL='true'; require('./index.js')\"",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [

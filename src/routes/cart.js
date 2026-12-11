@@ -4,9 +4,24 @@ const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const { authenticateUser, requireUser } = require('../middleware/userAuth');
 const { resolveAssetUrl } = require('../config/storage');
+const {
+    extractProductGalleryUrls,
+    extractProductPrimaryImage,
+    extractVariantOrProductImage,
+    resolveItemImage,
+} = require('../services/productImage');
+const { isProductPublicAndActive, getEffectiveStock } = require('../services/orderInventory');
 
 // JWT Secret
 const JWT_SECRET = require('../config').jwtSecret;
+
+const CART_PRODUCT_POPULATE_FIELDS =
+    'name sku image galleryImages images colorVariants price category stock status isPublic ' +
+    'codAvailable codCharge freeShipping shippingCharge weight dimensions ' +
+    'management.pricing.sellingPrice management.media management.colorVariants ' +
+    'management.shipping.codAvailable management.shipping.codCharge ' +
+    'management.shipping.freeShipping management.shipping.shippingCharge ' +
+    'management.shipping.weightKg management.shipping.dimensionsCm';
 
 function safeVariantValue(v) {
     if (typeof v !== 'string') return '';
@@ -36,18 +51,39 @@ function mapCartItemsForResponse(items, req) {
             ? { ...(raw.product.toJSON ? raw.product.toJSON() : raw.product) }
             : raw.product;
 
+        const selectedColor = raw?.color || p?.color || '';
+        const resolvedItemImage = resolveItemImage(req, {
+            itemImage: raw?.image || raw?.selectedImage,
+            product: p && typeof p === 'object' ? p : null,
+            selectedColor,
+        });
+
         if (p && typeof p === 'object') {
             if (raw?.name) p.name = raw.name;
             if (raw?.sku) p.sku = raw.sku;
-            // Resolve stored image references (legacy S3 URLs, proxy paths,
-            // or snapshots) to a current, usable proxy URL.
-            if (raw?.image) p.image = resolveAssetUrl(req, raw.image);
-            else if (p?.image) p.image = resolveAssetUrl(req, p.image);
+            const resolvedPrimary = resolveAssetUrl(req, extractProductPrimaryImage(p));
+            p.image = resolvedItemImage || resolvedPrimary || '';
+            const gallery = extractProductGalleryUrls(p)
+                .map((u) => resolveAssetUrl(req, u))
+                .filter(Boolean);
+            p.galleryImages = gallery;
+            if (Array.isArray(p.colorVariants)) {
+                p.colorVariants = p.colorVariants.map((v) => ({
+                    ...v,
+                    images: Array.isArray(v?.images)
+                        ? v.images.map((img) => resolveAssetUrl(req, img)).filter(Boolean)
+                        : [],
+                }));
+            }
             if (raw?.size) p.size = raw.size;
             if (raw?.color) p.color = raw.color;
         }
 
-        return { ...raw, product: p };
+        return {
+            ...raw,
+            image: resolvedItemImage || (p && typeof p === 'object' ? p.image : '') || '',
+            product: p,
+        };
     });
 }
 
@@ -93,7 +129,7 @@ const Cart = mongoose.models.Cart || mongoose.model('Cart', CartSchema);
 router.get('/', authenticateUser, requireUser, async (req, res) => {
     try {
         const cart = await Cart.findOne({ user: req.user._id })
-            .populate('items.product', 'name sku image price category management.pricing.sellingPrice management.shipping.codAvailable management.shipping.codCharge management.shipping.freeShipping management.shipping.shippingCharge management.shipping.weightKg management.shipping.dimensionsCm');
+            .populate('items.product', CART_PRODUCT_POPULATE_FIELDS);
 
         if (!cart) {
             return res.json({ items: [], totalAmount: 0 });
@@ -136,16 +172,19 @@ router.post('/add', authenticateUser, requireUser, async (req, res) => {
     try {
         const { productId, quantity, size, color, image, price, name, sku } = req.body;
 
-        if (!productId || !quantity || quantity < 1) {
-            return res.status(400).json({ error: 'Product ID and quantity are required' });
+        const qty = Number(quantity);
+        if (!productId || !Number.isInteger(qty) || qty < 1) {
+            return res.status(400).json({ error: 'Product ID and positive integer quantity are required' });
         }
 
-        // Verify product exists and get price
+        // Verify product exists, is active/public, and has stock
         const Product = mongoose.model('Product');
         const product = await Product.findById(productId);
-        if (!product || product.status !== 'active') {
+        if (!isProductPublicAndActive(product)) {
             return res.status(404).json({ error: 'Product not found or not available' });
         }
+        const availableStock = getEffectiveStock(product);
+        const authoritativePrice = Number(product?.management?.pricing?.sellingPrice ?? product?.price ?? 0) || 0;
 
         // Find or create user's cart
         let cart = await Cart.findOne({ user: req.userId });
@@ -167,16 +206,27 @@ router.post('/add', authenticateUser, requireUser, async (req, res) => {
             });
         }
 
-        const incomingPrice = safeNumberValue(price);
+        const existingQty = existingItemIndex >= 0 ? Number(cart.items[existingItemIndex].quantity || 0) : 0;
+        if (availableStock < existingQty + qty) {
+            return res.status(409).json({
+                error: availableStock <= 0
+                    ? 'This product is currently out of stock'
+                    : `Only ${availableStock} unit(s) available in stock`,
+            });
+        }
+
         const incomingName = safeStringValue(name);
         const incomingSku = safeStringValue(sku);
 
+        const resolvedFallbackImage = safeUrlValue(
+            safeUrlValue(image) || extractVariantOrProductImage(product, safeVariantValue(color))
+        );
+
         if (existingItemIndex >= 0) {
             // Update quantity
-            cart.items[existingItemIndex].quantity += quantity;
-            const incomingImage = safeUrlValue(image);
-            if (incomingImage) {
-                cart.items[existingItemIndex].image = incomingImage;
+            cart.items[existingItemIndex].quantity += qty;
+            if (resolvedFallbackImage) {
+                cart.items[existingItemIndex].image = resolvedFallbackImage;
             }
 
             if (incomingName) {
@@ -187,20 +237,18 @@ router.post('/add', authenticateUser, requireUser, async (req, res) => {
                 cart.items[existingItemIndex].sku = incomingSku;
             }
 
-            if (incomingPrice !== null && incomingPrice >= 0) {
-                cart.items[existingItemIndex].price = incomingPrice;
-            }
+            cart.items[existingItemIndex].price = authoritativePrice;
         } else {
             // Add new item
             cart.items.push({
                 product: productId,
-                quantity,
-                price: (incomingPrice !== null && incomingPrice >= 0) ? incomingPrice : product.price,
+                quantity: qty,
+                price: authoritativePrice,
                 name: incomingName,
                 sku: incomingSku,
                 size: safeVariantValue(size),
                 color: safeVariantValue(color),
-                image: safeUrlValue(image),
+                image: resolvedFallbackImage,
                 addedAt: new Date(),
             });
         }
@@ -212,7 +260,7 @@ router.post('/add', authenticateUser, requireUser, async (req, res) => {
 
         // Return updated cart with populated product details
         const updatedCart = await Cart.findOne({ user: req.userId })
-            .populate('items.product', 'name sku image price category management.pricing.sellingPrice management.shipping.codAvailable management.shipping.codCharge management.shipping.freeShipping management.shipping.shippingCharge management.shipping.weightKg management.shipping.dimensionsCm');
+            .populate('items.product', CART_PRODUCT_POPULATE_FIELDS);
 
         if (!updatedCart) {
             return res.status(500).json({ error: 'Failed to retrieve updated cart' });
@@ -234,8 +282,9 @@ router.put('/update', authenticateUser, requireUser, async (req, res) => {
     try {
         const { productId, quantity, size, color } = req.body;
 
-        if (!productId || quantity < 0) {
-            return res.status(400).json({ error: 'Product ID and valid quantity are required' });
+        const qty = Number(quantity);
+        if (!productId || !Number.isInteger(qty) || qty < 0) {
+            return res.status(400).json({ error: 'Product ID and valid non-negative integer quantity are required' });
         }
 
         // Handle if productId is an object (from frontend serialization issue)
@@ -261,12 +310,25 @@ router.put('/update', authenticateUser, requireUser, async (req, res) => {
             return res.status(404).json({ error: 'Item not found in cart' });
         }
 
-        if (quantity === 0) {
+        if (qty === 0) {
             // Remove item
             cart.items.splice(itemIndex, 1);
         } else {
+            const Product = mongoose.model('Product');
+            const product = await Product.findById(actualProductId);
+            if (!isProductPublicAndActive(product)) {
+                return res.status(404).json({ error: 'Product not found or not available' });
+            }
+            const availableStock = getEffectiveStock(product);
+            if (availableStock < qty) {
+                return res.status(409).json({
+                    error: availableStock <= 0
+                        ? 'This product is currently out of stock'
+                        : `Only ${availableStock} unit(s) available in stock`,
+                });
+            }
             // Update quantity
-            cart.items[itemIndex].quantity = quantity;
+            cart.items[itemIndex].quantity = qty;
         }
 
         // Recalculate total amount
@@ -276,7 +338,7 @@ router.put('/update', authenticateUser, requireUser, async (req, res) => {
 
         // Return updated cart with populated product details
         const updatedCart = await Cart.findOne({ user: req.userId })
-            .populate('items.product', 'name sku image price category management.pricing.sellingPrice management.shipping.codAvailable management.shipping.codCharge management.shipping.freeShipping management.shipping.shippingCharge management.shipping.weightKg management.shipping.dimensionsCm');
+            .populate('items.product', CART_PRODUCT_POPULATE_FIELDS);
 
         if (!updatedCart) {
             return res.status(500).json({ error: 'Failed to retrieve updated cart' });
@@ -322,7 +384,7 @@ router.delete('/remove/:productId', authenticateUser, requireUser, async (req, r
 
         // Return updated cart with populated product details
         const updatedCart = await Cart.findOne({ user: req.userId })
-            .populate('items.product', 'name sku image price category management.pricing.sellingPrice management.shipping.codAvailable management.shipping.codCharge management.shipping.freeShipping management.shipping.shippingCharge management.shipping.weightKg management.shipping.dimensionsCm');
+            .populate('items.product', CART_PRODUCT_POPULATE_FIELDS);
 
         if (!updatedCart) {
             return res.status(500).json({ error: 'Failed to retrieve updated cart' });
@@ -381,7 +443,7 @@ router.delete('/remove', authenticateUser, requireUser, async (req, res) => {
 
         // Return updated cart with populated product details
         const updatedCart = await Cart.findOne({ user: req.userId })
-            .populate('items.product', 'name sku image price category management.pricing.sellingPrice management.shipping.codAvailable management.shipping.codCharge management.shipping.freeShipping management.shipping.shippingCharge management.shipping.weightKg management.shipping.dimensionsCm');
+            .populate('items.product', CART_PRODUCT_POPULATE_FIELDS);
 
         if (!updatedCart) {
             return res.status(500).json({ error: 'Failed to retrieve updated cart' });
@@ -453,7 +515,7 @@ router.delete('/remove-by-object', authenticateUser, requireUser, async (req, re
 
         // Return updated cart with populated product details
         const updatedCart = await Cart.findOne({ user: req.userId })
-            .populate('items.product', 'name sku image price category management.pricing.sellingPrice management.shipping.codAvailable management.shipping.codCharge management.shipping.freeShipping management.shipping.shippingCharge management.shipping.weightKg management.shipping.dimensionsCm');
+            .populate('items.product', CART_PRODUCT_POPULATE_FIELDS);
 
         if (!updatedCart) {
             return res.status(500).json({ error: 'Failed to retrieve updated cart' });
@@ -521,12 +583,25 @@ router.put('/update-by-object', authenticateUser, requireUser, async (req, res) 
             return res.status(404).json({ error: 'Item not found in cart' });
         }
 
-        if (quantity === 0) {
+        if (qty === 0) {
             // Remove item
             cart.items.splice(itemIndex, 1);
         } else {
+            const Product = mongoose.model('Product');
+            const product = await Product.findById(actualProductId);
+            if (!isProductPublicAndActive(product)) {
+                return res.status(404).json({ error: 'Product not found or not available' });
+            }
+            const availableStock = getEffectiveStock(product);
+            if (availableStock < qty) {
+                return res.status(409).json({
+                    error: availableStock <= 0
+                        ? 'This product is currently out of stock'
+                        : `Only ${availableStock} unit(s) available in stock`,
+                });
+            }
             // Update quantity
-            cart.items[itemIndex].quantity = quantity;
+            cart.items[itemIndex].quantity = qty;
         }
 
         // Recalculate total amount
@@ -536,7 +611,7 @@ router.put('/update-by-object', authenticateUser, requireUser, async (req, res) 
 
         // Return updated cart with populated product details
         const updatedCart = await Cart.findOne({ user: req.userId })
-            .populate('items.product', 'name sku image price category management.pricing.sellingPrice management.shipping.codAvailable management.shipping.codCharge management.shipping.freeShipping management.shipping.shippingCharge management.shipping.weightKg management.shipping.dimensionsCm');
+            .populate('items.product', CART_PRODUCT_POPULATE_FIELDS);
 
         if (!updatedCart) {
             return res.status(500).json({ error: 'Failed to retrieve updated cart' });
@@ -555,14 +630,11 @@ router.put('/update-by-object', authenticateUser, requireUser, async (req, res) 
 });
 router.delete('/clear', authenticateUser, requireUser, async (req, res) => {
     try {
-        const cart = await Cart.findOne({ user: req.userId });
-        if (!cart) {
-            return res.status(404).json({ error: 'Cart not found' });
-        }
-
-        cart.items = [];
-        cart.totalAmount = 0;
-        await cart.save();
+        await Cart.findOneAndUpdate(
+            { user: req.userId },
+            { $set: { items: [], totalAmount: 0 } },
+            { new: true }
+        );
 
         res.json({
             message: 'Cart cleared',

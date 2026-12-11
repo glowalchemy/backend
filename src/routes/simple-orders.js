@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 
 const { UserModel } = require('../models/user');
@@ -10,6 +11,17 @@ const domainEvents = require('../services/domainEvents');
 const { validateTransition } = require('../middleware/stateMachine');
 const { calculateOrderTotals, roundMoney } = require('../services/shippingCalculator');
 const { resolveAssetUrl } = require('../config/storage');
+const {
+  extractProductGalleryUrls,
+  extractProductPrimaryImage,
+  resolveItemImage,
+} = require('../services/productImage');
+const {
+  validateOrderItems,
+  reserveStockForItems,
+  rollbackReservedStock,
+  restoreStockForCancelledOrderOnce,
+} = require('../services/orderInventory');
 
 const router = express.Router();
 
@@ -97,16 +109,42 @@ router.post('/cod', async (req, res) => {
     }
 
     // Idempotency: a double submit (double click, client retry after a timeout)
-    // must not create a second order or a second Shiprocket shipment. The
-    // client sends one stable id per checkout attempt; a repeat returns the
-    // order that already exists. Absent header/field = previous behaviour.
+    // must not create a second order or a second Shiprocket shipment.
+    const customer = req.body?.customer && typeof req.body.customer === 'object' ? req.body.customer : {};
+    const address = req.body?.address && typeof req.body.address === 'object' ? req.body.address : {};
+
     const clientRequestId = String(req.body?.clientRequestId || '').trim().slice(0, 100);
+    const clientRequestHash = clientRequestId
+      ? crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify({
+              items: items.map((it) => ({
+                productId: String(it?.productId || '').trim(),
+                quantity: Number(it?.quantity ?? 0),
+                size: String(it?.selectedSize || it?.size || ''),
+                color: String(it?.selectedColor || it?.color || ''),
+              })),
+              postalCode: String(address?.postalCode || '').trim(),
+              line1: String(address?.line1 || '').trim(),
+              paymentMethod: 'cod',
+            }),
+          )
+          .digest('hex')
+      : '';
+
     if (clientRequestId) {
       const existing = await db.collection('orders').findOne({
         user: new mongoose.Types.ObjectId(auth.userId),
         clientRequestId,
       });
       if (existing) {
+        if (existing.clientRequestHash && existing.clientRequestHash !== clientRequestHash) {
+          return res.status(409).json({
+            success: false,
+            message: 'Idempotency key already used for a different order payload',
+          });
+        }
         return res.json({
           success: true,
           duplicate: true,
@@ -116,29 +154,14 @@ router.post('/cod', async (req, res) => {
       }
     }
 
-    const productIds = items
-      .map((it) => String(it?.productId || '').trim())
-      .filter((id) => id && mongoose.Types.ObjectId.isValid(id));
-
-    const products = await db
-      .collection('products')
-      .find({ _id: { $in: productIds.map((id) => new mongoose.Types.ObjectId(id)) } })
-      .project({ codAvailable: 1, codCharge: 1, management: 1, shippingCharge: 1, freeShipping: 1, weight: 1, dimensions: 1, price: 1 })
-      .toArray();
-
-    const productById = new Map(products.map((p) => [String(p._id), p]));
-
-    for (const it of items) {
-      const pid = String(it?.productId || '').trim();
-      if (!pid || !mongoose.Types.ObjectId.isValid(pid)) {
-        return res.status(400).json({ success: false, message: 'Invalid productId in items' });
-      }
-      const p = productById.get(pid);
-      const codAvailable = typeof p?.codAvailable === 'boolean' ? p.codAvailable : Boolean(p?.management?.shipping?.codAvailable);
-      if (!codAvailable) {
-        return res.status(400).json({ success: false, message: 'Cash on Delivery is not available for one or more items' });
-      }
+    const validation = await validateOrderItems(items, { isCod: true });
+    if (!validation.ok) {
+      return res.status(validation.statusCode || 400).json({
+        success: false,
+        message: validation.message,
+      });
     }
+    const { productById } = validation;
 
     // Server-side calculation of order totals using shared utility
     const { subtotal, shipping, codCharge, tax, total, items: enrichedItems } = calculateOrderTotals(
@@ -147,46 +170,57 @@ router.post('/cod', async (req, res) => {
       { isCod: true, taxRate: 0.18 }
     );
 
-    const safeNum = (v) => Number(v ?? 0) || 0;
+    const reservation = await reserveStockForItems(items);
+    if (!reservation.ok) {
+      return res.status(reservation.statusCode || 409).json({
+        success: false,
+        message: reservation.message || 'Insufficient stock',
+      });
+    }
+
     const nowIso = new Date().toISOString();
     const part = Math.random().toString(16).slice(2, 8).toUpperCase();
     const orderNumber = `ORD-${Date.now().toString().slice(-6)}-${part}`;
 
-    const customer = req.body?.customer && typeof req.body.customer === 'object' ? req.body.customer : {};
-    const address = req.body?.address && typeof req.body.address === 'object' ? req.body.address : {};
-
-    const insert = await db.collection('orders').insertOne({
-      user: new mongoose.Types.ObjectId(auth.userId),
-      orderNumber,
-      ...(clientRequestId ? { clientRequestId } : {}),
-      status: 'new',
-      createdAt: new Date(nowIso),
-      updatedAt: new Date(nowIso),
-      currency: String(req.body?.currency || 'INR'),
-      subtotal,
-      shipping,
-      tax,
-      codCharge,
-      total,
-      paymentMethod: 'cod',
-      items: enrichedItems,
-      customer: {
-        name: String(customer?.name || ''),
-        email: String(customer?.email || '').toLowerCase(),
-        phone: String(customer?.phone || ''),
-      },
-      address: {
-        line1: String(address?.line1 || ''),
-        line2: String(address?.line2 || ''),
-        city: String(address?.city || ''),
-        state: String(address?.state || ''),
-        postalCode: String(address?.postalCode || ''),
-        country: String(address?.country || 'India'),
-      },
-      createdAtIso: nowIso,
-      statusHistory: [{ status: 'new', at: nowIso, source: 'cod' }],
-      statusTimestamps: { new: nowIso },
-    });
+    let insert;
+    try {
+      insert = await db.collection('orders').insertOne({
+        user: new mongoose.Types.ObjectId(auth.userId),
+        orderNumber,
+        ...(clientRequestId ? { clientRequestId, clientRequestHash } : {}),
+        status: 'new',
+        createdAt: new Date(nowIso),
+        updatedAt: new Date(nowIso),
+        currency: String(req.body?.currency || 'INR'),
+        subtotal,
+        shipping,
+        tax,
+        codCharge,
+        total,
+        paymentMethod: 'cod',
+        items: enrichedItems,
+        customer: {
+          name: String(customer?.name || ''),
+          email: String(customer?.email || '').toLowerCase(),
+          phone: String(customer?.phone || ''),
+        },
+        address: {
+          line1: String(address?.line1 || ''),
+          line2: String(address?.line2 || ''),
+          city: String(address?.city || ''),
+          state: String(address?.state || ''),
+          postalCode: String(address?.postalCode || ''),
+          country: String(address?.country || 'India'),
+        },
+        createdAtIso: nowIso,
+        stockAdjustedAt: nowIso,
+        statusHistory: [{ status: 'new', at: nowIso, source: 'cod' }],
+        statusTimestamps: { new: nowIso },
+      });
+    } catch (insertErr) {
+      await rollbackReservedStock(reservation.reserved);
+      throw insertErr;
+    }
 
     // Create Shiprocket shipment for COD orders only when automatic
     // fulfillment is enabled (SHIPROCKET_AUTO_CREATE_SHIPMENT=true).
@@ -234,11 +268,7 @@ router.post('/cod', async (req, res) => {
       }
     }
 
-    try {
-      await adjustStockForOrderOnce(db, insert.insertedId, items);
-    } catch (e) {
-      console.error('Stock deduction error (COD):', e);
-    }
+    // Stock was already atomically reserved prior to insertOne (stockAdjustedAt set).
 
     const io = req.app.get('io');
     if (io) {
@@ -390,7 +420,7 @@ function toOrderRow(doc) {
   };
 }
 
-function normalizeOrderItemSnapshot(req, rawItem) {
+function normalizeOrderItemSnapshot(req, rawItem, product = null) {
   const item = rawItem && typeof rawItem === 'object' ? rawItem : {};
 
   const selectedSize = String(item.selectedSize ?? item.size ?? '').trim();
@@ -398,7 +428,11 @@ function normalizeOrderItemSnapshot(req, rawItem) {
 
   const selectedImageRaw = String(item.selectedImage ?? '').trim();
   const legacyImageRaw = String(item.image ?? '').trim();
-  const selectedImage = toAbsoluteUrl(req, selectedImageRaw || legacyImageRaw);
+  const selectedImage = resolveItemImage(req, {
+    itemImage: selectedImageRaw || legacyImageRaw,
+    product,
+    selectedColor,
+  });
 
   return {
     productId: String(item.productId ?? ''),
@@ -410,6 +444,44 @@ function normalizeOrderItemSnapshot(req, rawItem) {
     selectedImage,
     shippingCharge: Number(item.shippingCharge ?? 0) || 0,
     isFlatShipping: Boolean(item.isFlatShipping),
+  };
+}
+
+function computeOrderFinancials(doc, payment) {
+  const pm = String(doc?.paymentMethod || payment?.paymentMethod || payment?.provider || '').trim().toLowerCase();
+  const status = normalizeStatus(doc?.status);
+  const productSubtotal = Number(doc?.subtotal ?? 0) || 0;
+  const discount = Number(doc?.discount ?? 0) || 0;
+  const gstAmount = Number(doc?.tax ?? 0) || 0;
+  const shippingFee = Number(doc?.shipping ?? 0) || 0;
+  const codFee = Number(doc?.codCharge ?? 0) || 0;
+  const grandTotal = Number(doc?.total ?? 0) || 0;
+
+  const isCodOrder = pm === 'cod';
+  const isTerminalCancelled = ['cancelled', 'returned'].includes(status);
+  const codCollectableAmount = isCodOrder && !isTerminalCancelled && doc?.codCollected !== true ? grandTotal : 0;
+
+  let paymentCollectionStatus = 'pending';
+  let paymentSettlementStatus = 'unsettled';
+  if (isCodOrder) {
+    paymentCollectionStatus = doc?.codCollected === true ? 'collected' : (isTerminalCancelled ? 'not_applicable' : 'pending_collection');
+    paymentSettlementStatus = doc?.codSettled === true ? 'settled' : (isTerminalCancelled ? 'not_applicable' : 'pending_remittance');
+  } else {
+    const pStat = String(payment?.status || '').toLowerCase();
+    paymentCollectionStatus = pStat === 'completed' ? 'collected' : (pStat || 'pending');
+    paymentSettlementStatus = pStat === 'completed' ? 'settled' : 'unsettled';
+  }
+
+  return {
+    productSubtotal,
+    discount,
+    gstAmount,
+    shippingFee,
+    codFee,
+    grandTotal,
+    codCollectableAmount,
+    paymentCollectionStatus,
+    paymentSettlementStatus,
   };
 }
 
@@ -438,7 +510,7 @@ async function getProductsByIds(db, ids) {
   const products = await db
     .collection('products')
     .find({ _id: { $in: objectIds } })
-    .project({ name: 1, price: 1, image: 1, galleryImages: 1, slug: 1 })
+    .project({ name: 1, price: 1, image: 1, galleryImages: 1, images: 1, colorVariants: 1, management: 1, slug: 1 })
     .toArray();
 
   const map = new Map();
@@ -638,28 +710,39 @@ router.post('/:id/cancel', async (req, res) => {
     const _id = new mongoose.Types.ObjectId(id);
     const uid = new mongoose.Types.ObjectId(auth.userId);
 
-    const order = await db.collection('orders').findOne({
-      _id,
-      $or: [{ user: uid }, { 'customer.email': auth.email }],
-    });
-
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    const currentStatus = normalizeStatus(order.status);
-    if (['cancelled', 'returned', 'delivered', 'shipped'].includes(currentStatus)) {
-      return res.status(400).json({ success: false, message: `Order cannot be cancelled from status ${currentStatus}` });
-    }
-
     const nowIso = new Date().toISOString();
-    await db.collection('orders').updateOne(
-      { _id },
+    const cancelClaim = await db.collection('orders').findOneAndUpdate(
+      {
+        _id,
+        $or: [{ user: uid }, { 'customer.email': auth.email }],
+        status: { $nin: ['cancelled', 'canceled', 'returned', 'delivered', 'shipped', 'completed'] },
+      },
       {
         $set: { status: 'cancelled', [`statusTimestamps.cancelled`]: nowIso },
         $push: { statusHistory: { status: 'cancelled', at: nowIso, source: 'user' } },
       },
+      { returnDocument: 'before' },
     );
+
+    const order = cancelClaim?.value || (cancelClaim && cancelClaim._id ? cancelClaim : null);
+    if (!order) {
+      const existing = await db.collection('orders').findOne({
+        _id,
+        $or: [{ user: uid }, { 'customer.email': auth.email }],
+      });
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Order not found' });
+      }
+      const existingStatus = normalizeStatus(existing.status);
+      if (existingStatus === 'cancelled') {
+        return res.json({
+          success: true,
+          alreadyCancelled: true,
+          data: { id: String(existing._id), status: 'cancelled', refundRequest: null },
+        });
+      }
+      return res.status(400).json({ success: false, message: `Order cannot be cancelled from status ${existingStatus}` });
+    }
 
     // Best-effort: cancel Shiprocket order if shipment exists.
     try {
@@ -703,7 +786,7 @@ router.post('/:id/cancel', async (req, res) => {
     try {
       const isPhonePePrepaid = String(order?.paymentMethod || '').toLowerCase() === 'phonepe';
       const rawOrderStatus = String(order?.status || '').trim().toLowerCase();
-      if (isPhonePePrepaid && rawOrderStatus === 'paid') {
+      if (isPhonePePrepaid && ['paid', 'processing', 'paid_but_shipment_failed'].includes(rawOrderStatus)) {
         const payment = await db.collection('payments').findOne({ order: _id, user: uid, provider: 'phonepe', status: 'completed' });
         if (payment) {
           const existing = await db.collection('refund_requests').findOne({ orderId: String(_id), paymentId: String(payment._id) });
@@ -756,14 +839,7 @@ router.post('/:id/cancel', async (req, res) => {
       }))
       .filter((x) => x.productId && x.quantity > 0);
 
-    for (const it of restockOps) {
-      if (!mongoose.Types.ObjectId.isValid(it.productId)) continue;
-      // eslint-disable-next-line no-await-in-loop
-      await ProductModel.updateOne(
-        { _id: new mongoose.Types.ObjectId(it.productId) },
-        { $inc: { stock: it.quantity } },
-      );
-    }
+    await restoreStockForCancelledOrderOnce(db, _id);
 
     const io = req.app.get('io');
     if (io) {
@@ -1217,6 +1293,7 @@ router.put('/:id/status', async (req, res) => {
     const io = req.app.get('io');
 
     if (status === 'cancelled') {
+      await restoreStockForCancelledOrderOnce(db, _id);
       try {
         const { Shipment } = require('../models/shipment');
         const shipment = await Shipment.findOne({ order: _id });
@@ -1444,14 +1521,32 @@ router.get('/my', async (req, res) => {
     ];
 
     const docs = await db.collection('orders').aggregate(pipeline).toArray();
+    const myProductIds = docs.flatMap((d) => (Array.isArray(d.items) ? d.items.map((i) => i?.productId).filter(Boolean) : []));
+    const myProductMap = await getProductsByIds(db, myProductIds);
 
     res.json({
       success: true,
       data: docs.map((doc) => ({
         ...toOrderRow(doc),
+        ...computeOrderFinancials(doc, doc.payment),
         total: Number(doc.total ?? 0) || 0,
+        subtotal: Number(doc.subtotal ?? 0) || 0,
+        tax: Number(doc.tax ?? 0) || 0,
         createdAtIso: doc.createdAtIso || (doc.createdAt ? new Date(doc.createdAt).toISOString() : ''),
-        itemsDetail: Array.isArray(doc.items) ? doc.items.map((it) => normalizeOrderItemSnapshot(req, it)) : [],
+        customerPhone: String(doc?.customer?.phone || ''),
+        address: doc?.address && typeof doc.address === 'object'
+          ? {
+              line1: String(doc.address.line1 || ''),
+              line2: String(doc.address.line2 || ''),
+              city: String(doc.address.city || ''),
+              state: String(doc.address.state || ''),
+              postalCode: String(doc.address.postalCode || ''),
+              country: String(doc.address.country || 'India'),
+            }
+          : null,
+        itemsDetail: Array.isArray(doc.items)
+          ? doc.items.map((it) => normalizeOrderItemSnapshot(req, it, myProductMap.get(String(it?.productId ?? '')) || null))
+          : [],
         orderStatus: normalizeStatus(doc.status),
         adminStatus: doc.adminStatus || normalizeStatus(doc.status), // Add admin status for display
         payment: doc.payment ? {
@@ -1515,14 +1610,19 @@ router.get('/', async (req, res) => {
     ];
 
     const docs = await db.collection('orders').aggregate(pipeline).toArray();
+    const adminProductIds = docs.flatMap((d) => (Array.isArray(d.items) ? d.items.map((i) => i?.productId).filter(Boolean) : []));
+    const adminProductMap = await getProductsByIds(db, adminProductIds);
 
     res.json({
       success: true,
       data: docs.map((doc) => ({
         ...toOrderRow(doc),
+        ...computeOrderFinancials(doc, doc.payment),
         total: Number(doc.total ?? 0) || 0,
         createdAtIso: doc.createdAtIso || (doc.createdAt ? new Date(doc.createdAt).toISOString() : ''),
-        itemsDetail: Array.isArray(doc.items) ? doc.items.map((it) => normalizeOrderItemSnapshot(req, it)) : [],
+        itemsDetail: Array.isArray(doc.items)
+          ? doc.items.map((it) => normalizeOrderItemSnapshot(req, it, adminProductMap.get(String(it?.productId ?? '')) || null))
+          : [],
         orderStatus: normalizeStatus(doc.status),
         adminStatus: doc.adminStatus || normalizeStatus(doc.status), // Add admin status for display
         payment: doc.payment ? {
@@ -1606,7 +1706,11 @@ router.get('/:id', async (req, res) => {
       const selectedSize = String(item?.selectedSize ?? item?.size ?? '').trim();
       const selectedColor = String(item?.selectedColor ?? item?.color ?? '').trim();
       const selectedImageCandidate = String(item?.selectedImage ?? '').trim() || String(item?.image ?? '').trim();
-      const selectedImage = toAbsoluteUrl(req, selectedImageCandidate);
+      const selectedImage = resolveItemImage(req, {
+        itemImage: selectedImageCandidate,
+        product,
+        selectedColor,
+      });
 
       return {
         productId: pid,
@@ -1623,6 +1727,10 @@ router.get('/:id', async (req, res) => {
               id: String(product._id),
               slug: String(product.slug || ''),
               name: String(product.name || ''),
+              image: resolveAssetUrl(req, extractProductPrimaryImage(product)),
+              galleryImages: extractProductGalleryUrls(product)
+                .map((u) => resolveAssetUrl(req, u))
+                .filter(Boolean),
             }
           : null,
       };
@@ -1656,6 +1764,7 @@ router.get('/:id', async (req, res) => {
       success: true,
       data: {
         ...doc,
+        ...computeOrderFinancials(doc, payment),
         id: String(doc._id),
         status: normalizeStatus(doc.status),
         adminStatus: doc.adminStatus || normalizeStatus(doc.status), // Add admin status for display
@@ -2246,4 +2355,5 @@ router.get('/:id/shipment-timeline', async (req, res) => {
   }
 });
 
+router.adjustStockForOrderOnce = adjustStockForOrderOnce;
 module.exports = router;

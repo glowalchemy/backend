@@ -12,13 +12,18 @@ async function createNotification({
   type,
   io,
   emitToAdmin = false,
+  metadata,
 }) {
+  const safeMetadata = metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+    ? metadata
+    : {};
   const doc = await NotificationModel.create({
     userId: userId ? new mongoose.Types.ObjectId(String(userId)) : null,
     title: String(title || '').trim(),
     message: String(message || '').trim(),
     type: String(type || '').trim(),
     isRead: false,
+    metadata: safeMetadata,
   });
 
   const payload = {
@@ -28,6 +33,7 @@ async function createNotification({
     message: doc.message,
     type: doc.type,
     isRead: doc.isRead,
+    metadata: doc.metadata || {},
     createdAt: doc.createdAt,
   };
 
@@ -44,7 +50,7 @@ async function createNotification({
   return payload;
 }
 
-async function createAdminNotification({ title, message, type, io }) {
+async function createAdminNotification({ title, message, type, io, metadata }) {
   return createNotification({
     userId: null,
     title,
@@ -52,6 +58,7 @@ async function createAdminNotification({ title, message, type, io }) {
     type: `admin_${String(type || '').trim()}`,
     io,
     emitToAdmin: true,
+    metadata,
   });
 }
 

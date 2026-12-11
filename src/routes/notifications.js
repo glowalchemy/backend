@@ -40,6 +40,7 @@ router.get('/', authenticateAny, async (req, res) => {
         message: n.message,
         type: n.type,
         isRead: Boolean(n.isRead),
+        metadata: n.metadata && typeof n.metadata === 'object' ? n.metadata : {},
         createdAt: n.createdAt,
       })),
       meta: { page, limit, total, unreadCount: Number(unreadCount ?? 0) || 0 },

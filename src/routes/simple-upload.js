@@ -254,6 +254,22 @@ router.get('/file/*', async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid file key' });
         }
 
+        // Local development media cache (never active in production)
+        const localCacheDir = String(process.env.LOCAL_MEDIA_CACHE_DIR || '').trim();
+        if (process.env.NODE_ENV !== 'production' && localCacheDir) {
+            const path = require('path');
+            const fs = require('fs');
+            const cacheRoot = path.resolve(process.cwd(), localCacheDir);
+            const cachedFile = path.resolve(cacheRoot, key);
+            if (cachedFile.startsWith(cacheRoot + path.sep) && fs.existsSync(cachedFile)) {
+                const extDot = String(key).toLowerCase().match(/\.([a-z0-9]+)$/);
+                const contentType = extDot ? EXT_MIME['.' + extDot[1]] : undefined;
+                res.setHeader('Content-Type', contentType || 'application/octet-stream');
+                res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+                return res.sendFile(cachedFile);
+            }
+        }
+
         if (isVariantObjectKey(key)) {
             // Immutable optimized variant: stream bytes with immutable caching.
             const { body, contentLength, etag } = await getObjectStream(key);

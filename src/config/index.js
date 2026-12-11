@@ -5,7 +5,15 @@
 // throughout route/model/service files.
 
 const path = require('path');
-require('dotenv').config({ path: path.resolve(__dirname, '../../.env') });
+const fs = require('fs');
+const dotenv = require('dotenv');
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+if (process.env.GLOWALCHEMY_LOCAL === 'true') {
+  const localEnvPath = path.resolve(__dirname, '../../.env.local');
+  if (fs.existsSync(localEnvPath)) {
+    dotenv.config({ path: localEnvPath, override: true });
+  }
+}
 
 const env = process.env;
 

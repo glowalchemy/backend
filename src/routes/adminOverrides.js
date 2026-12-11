@@ -7,8 +7,10 @@ const { validateTransition } = require('../middleware/stateMachine');
 const domainEvents = require('../services/domainEvents');
 const phonepeService = require('../services/phonepe.service');
 const { authenticateAny } = require('../middleware/authAny');
+const { adminRouter: directUpiAdminRouter } = require('./directUpi');
 
 const router = express.Router();
+router.use('/payments/direct-upi', directUpiAdminRouter);
 
 // Admin-only guard used by the admin mutation endpoints below.
 function adminOnly(req, res, next) {

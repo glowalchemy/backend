@@ -3,6 +3,8 @@
  * Centralized shipping calculation logic to ensure consistency across order creation routes
  */
 
+const { extractVariantOrProductImage } = require('./productImage');
+
 const roundMoney = (v) => Math.round((Number(v ?? 0) || 0) * 100) / 100;
 
 /**
@@ -106,7 +108,12 @@ function calculateOrderTotals(items, productById, options = {}) {
       name: String(it?.name || p?.name || ''),
       price: productPrice || Number(it?.price ?? 0) || 0,
       quantity: qty,
-      selectedImage: String(it?.selectedImage || it?.image || ''),
+      selectedImage: String(
+        it?.selectedImage ||
+        it?.image ||
+        extractVariantOrProductImage(p, it?.selectedColor || it?.color) ||
+        ''
+      ).trim(),
       selectedColor: String(it?.selectedColor || it?.color || ''),
       selectedSize: String(it?.selectedSize || it?.size || ''),
       shippingCharge: roundMoney(shippingCharge),

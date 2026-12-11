@@ -11,9 +11,19 @@ const { UserModel } = require('../models/user');
 const { ProductModel } = require('../models/product');
 const domainEvents = require('../services/domainEvents');
 const { calculateOrderTotals } = require('../services/shippingCalculator');
+const {
+  validateOrderItems,
+  reserveStockForItems,
+  rollbackReservedStock,
+} = require('../services/orderInventory');
 const phonepeService = require('../services/phonepe.service');
+const directUpiService = require('../services/directUpi.service');
+const directUpiRoutes = require('./directUpi');
 
 const router = express.Router();
+
+router.use('/direct-upi', directUpiRoutes.customerRouter);
+router.use('/webhook/direct-upi', express.raw({ type: 'application/json' }), directUpiRoutes.webhookRouter);
 
 const JWT_SECRET = require('../config').jwtSecret;
 
@@ -352,9 +362,22 @@ function computeAdminPaymentStats(db) {
 
 // GET /api/payments/methods
 router.get('/methods', async (_req, res) => {
+  const directUpiEnabled = directUpiService.isDirectUpiEnabled() && directUpiService.isDirectUpiConfigured();
+  const directUpiAutoVerify = directUpiService.isDirectUpiAutoVerifyEnabled();
   return res.json({
     success: true,
     data: [
+      {
+        id: 'direct_upi',
+        type: 'direct_upi',
+        name: 'Pay using UPI',
+        icon: '⚡',
+        enabled: directUpiEnabled,
+        configured: directUpiService.isDirectUpiConfigured(),
+        autoVerify: directUpiAutoVerify,
+        mode: directUpiAutoVerify ? 'authorized_provider_api' : 'manual_bank_reconciliation',
+        supportedApps: ['gpay', 'phonepe', 'paytm', 'bhim'],
+      },
       {
         id: 'phonepe',
         type: 'phonepe',
@@ -363,7 +386,7 @@ router.get('/methods', async (_req, res) => {
         enabled: isPhonePeEnabled() && isPhonePeConfigured(),
         configured: isPhonePeConfigured(),
       },
-      { id: 'upi', type: 'upi', name: 'UPI', icon: '💳', enabled: true },
+      { id: 'upi', type: 'upi', name: 'UPI', icon: '💳', enabled: directUpiEnabled },
     ],
   });
 });
@@ -642,6 +665,13 @@ function paymentDocToTransaction(p) {
     merchantTransactionId: String(p.providerOrderId || ''),
     paymentMode: String(p.paymentMode || ''),
     payerVpa: String(p?.metadata?.payerVpa || ''),
+    verifiedUTR: p.verifiedUTR || undefined,
+    paymentReference: p.paymentReference || undefined,
+    verificationStatus: p.verificationStatus || undefined,
+    verificationSource: p.verificationSource || undefined,
+    reconciliationStatus: p.reconciliationStatus || undefined,
+    refundStatus: p.refundStatus || undefined,
+    expiresAt: p.expiresAt ? new Date(p.expiresAt).toISOString() : undefined,
     gatewayResponse: last,
     createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : new Date().toISOString(),
     updatedAt: p.updatedAt ? new Date(p.updatedAt).toISOString() : new Date().toISOString(),
@@ -722,6 +752,7 @@ router.get('/transactions', async (req, res) => {
     });
 
     // COD orders are not stored in payments collection, so include them as pseudo transactions
+    const includeCod = !paymentMethod || paymentMethod.toLowerCase() === 'cod';
     const codMatch = { paymentMethod: { $in: ['cod', 'COD'] } };
     if (search) {
       codMatch.$or = [
@@ -729,10 +760,12 @@ router.get('/transactions', async (req, res) => {
       ];
     }
 
-    const codOrders = await Order.find(codMatch)
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(200)
-      .lean();
+    const codOrders = includeCod
+      ? await Order.find(codMatch)
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(200)
+          .lean()
+      : [];
 
     const codOrderIds = codOrders.map((o) => String(o._id));
     const codShipments = codOrderIds.length
@@ -1010,7 +1043,7 @@ function httpGetPhonePeJson({ baseUrl, path, headers }) {
 const { Payment } = require('../models/payment');
 const { Order } = require('../models/order');
 
-function authenticateToken(req, res, next) {
+async function authenticateToken(req, res, next) {
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.split(' ')[1];
 
@@ -1020,9 +1053,16 @@ function authenticateToken(req, res, next) {
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
+    if (decoded.type && decoded.type !== 'user') {
+      return res.status(403).json({ error: 'Access denied: User token required' });
+    }
     req.userId = decoded.userId || decoded.id;
     if (!req.userId) {
       return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+    const user = await UserModel.findById(req.userId).select('active').lean();
+    if (!user || !user.active) {
+      return res.status(401).json({ error: 'Invalid or deactivated user account' });
     }
     next();
   } catch (_err) {
@@ -1379,22 +1419,13 @@ router.post('/webhook/phonepe', express.raw({ type: 'application/json' }), async
           { returnDocument: 'before' },
         );
 
-        // If order was already adjusted, skip
-        if (lock && lock.value) {
+        const lockDoc = lock?.value || (lock && lock._id ? lock : null);
+        if (lockDoc) {
           const itemsArr = Array.isArray(updatedOrder.items) ? updatedOrder.items : [];
-          for (const it of itemsArr) {
-            const productId = String(it?.productId || '').trim();
-            const qty = Math.max(0, Number(it?.quantity ?? 0) || 0);
-            if (!productId || qty <= 0) continue;
-            if (!mongoose.Types.ObjectId.isValid(productId)) continue;
-            // eslint-disable-next-line no-await-in-loop
-            const upd = await ProductModel.updateOne(
-              { _id: new mongoose.Types.ObjectId(productId), stock: { $gte: qty } },
-              { $inc: { stock: -qty } },
-            );
-            if (!upd?.matchedCount) {
-              console.warn(`Insufficient stock for product ${productId}. qty=${qty}`);
-            }
+          const resv = await reserveStockForItems(itemsArr);
+          if (!resv.ok) {
+            console.warn('[WEBHOOK] Paid order stock reservation incomplete:', resv.message);
+            await ordersCollection.updateOne({ _id: updatedOrder._id }, { $unset: { stockAdjustedAt: '' } });
           }
         }
       } catch (e) {
@@ -1581,49 +1612,44 @@ router.post('/create-order', authenticateToken, async (req, res) => {
         return res.status(400).json({ error: 'Invalid orderData.items (missing productId/name/price/quantity)' });
       }
 
-      // ── SERVER-AUTHORITATIVE TOTALS ──────────────────────────────────
-      // Recalculate subtotal/shipping/tax/total from database product data.
-      // Client-provided amounts are NEVER trusted for charging or order totals.
+      // ── SERVER-AUTHORITATIVE TOTALS & PRODUCT/STOCK VALIDATION ─────────
       const rawItems = Array.isArray(orderData.items) ? orderData.items : [];
-      const itemProductIds = rawItems
-        .map((it) => String(it?.productId || '').trim())
-        .filter((id) => mongoose.Types.ObjectId.isValid(id));
-      const catalogProducts = itemProductIds.length
-        ? await ProductModel.find({ _id: { $in: itemProductIds } })
-            .select({ price: 1, shippingCharge: 1, freeShipping: 1, weight: 1, dimensions: 1, management: 1, codAvailable: 1, codCharge: 1 })
-            .lean()
-        : [];
-      const catalogById = new Map(catalogProducts.map((p) => [String(p._id), p]));
-      const unknownProduct = rawItems.some((it) => {
-        const pid = String(it?.productId || '').trim();
-        return pid && mongoose.Types.ObjectId.isValid(pid) && !catalogById.has(pid);
-      });
-      if (unknownProduct) {
-        return res.status(400).json({ error: 'Unknown product in order' });
-      }
-      // For online payments (PhonePe, UPI, etc.), DON'T create order now
-      // Order will be created AFTER payment success in the callback/webhook
-      // Only COD orders are created immediately
       const pm = String(orderData?.paymentMethod || provider || '').trim().toLowerCase();
+      const validation = await validateOrderItems(rawItems, { isCod: pm === 'cod' });
+      if (!validation.ok) {
+        return res.status(validation.statusCode || 400).json({ error: validation.message });
+      }
+      const catalogById = validation.productById;
+
       serverTotals = calculateOrderTotals(rawItems, catalogById, { isCod: pm === 'cod', taxRate: 0.18 });
       if (pm === 'cod') {
-        orderDoc = await Order.create({
-          user: new mongoose.Types.ObjectId(req.userId),
-          orderNumber: makeOrderNumber(),
-          status: 'new',
-          currency: String(orderData.currency || currency || 'INR'),
-          subtotal: serverTotals.subtotal,
-          shipping: serverTotals.shipping,
-          tax: serverTotals.tax,
-          codCharge: serverTotals.codCharge,
-          total: serverTotals.total,
-          paymentMethod: 'cod',
-          items: serverTotals.items,
-          customer: orderData.customer || {},
-          address: orderData.address || {},
-          createdAtIso: nowIso,
-        });
-        orderObjectId = orderDoc._id;
+        const reservation = await reserveStockForItems(rawItems);
+        if (!reservation.ok) {
+          return res.status(reservation.statusCode || 409).json({ error: reservation.message || 'Insufficient stock' });
+        }
+        try {
+          orderDoc = await Order.create({
+            user: new mongoose.Types.ObjectId(req.userId),
+            orderNumber: makeOrderNumber(),
+            status: 'new',
+            currency: String(orderData.currency || currency || 'INR'),
+            subtotal: serverTotals.subtotal,
+            shipping: serverTotals.shipping,
+            tax: serverTotals.tax,
+            codCharge: serverTotals.codCharge,
+            total: serverTotals.total,
+            paymentMethod: 'cod',
+            items: serverTotals.items,
+            customer: orderData.customer || {},
+            address: orderData.address || {},
+            createdAtIso: nowIso,
+            stockAdjustedAt: nowIso,
+          });
+          orderObjectId = orderDoc._id;
+        } catch (orderErr) {
+          await rollbackReservedStock(reservation.reserved);
+          throw orderErr;
+        }
 
         // Emit order placed notifications for COD orders
         try {
@@ -2084,37 +2110,42 @@ router.post('/verify', authenticateToken, async (req, res) => {
       const part = Math.random().toString(16).slice(2, 8).toUpperCase();
       const orderNumber = `ORD-${Date.now().toString().slice(-6)}-${part}`;
 
-      const createdOrder = await Order.create({
-        user: new mongoose.Types.ObjectId(req.userId),
-        orderNumber,
-        status: 'paid',
-        currency: effectiveOrderData.currency || 'INR',
-        subtotal: calcSubtotal,
-        shipping: calcShipping,
-        tax: calcTax,
-        codCharge: 0,
-        total: calcTotal,
-        paymentMethod: String(payment.paymentMethod || payment.provider || 'phonepe'),
-        items: enrichedItems,
-        customer: effectiveOrderData.customer || {},
-        address: effectiveOrderData.address || {},
-        createdAtIso: nowIso,
-        statusHistory: [{ status: 'paid', at: nowIso, source: 'phonepe' }],
-        statusTimestamps: { paid: nowIso },
-      });
+      const resv = await reserveStockForItems(enrichedItems);
+      const stockDeducted = resv.ok;
+
+      let createdOrder;
+      try {
+        createdOrder = await Order.create({
+          user: new mongoose.Types.ObjectId(req.userId),
+          orderNumber,
+          status: stockDeducted ? 'paid' : 'processing',
+          currency: effectiveOrderData.currency || 'INR',
+          subtotal: calcSubtotal,
+          shipping: calcShipping,
+          tax: calcTax,
+          codCharge: 0,
+          total: calcTotal,
+          paymentMethod: String(payment.paymentMethod || payment.provider || 'phonepe'),
+          items: enrichedItems,
+          customer: effectiveOrderData.customer || {},
+          address: effectiveOrderData.address || {},
+          createdAtIso: nowIso,
+          ...(stockDeducted ? { stockAdjustedAt: nowIso } : {}),
+          statusHistory: [{
+            status: stockDeducted ? 'paid' : 'processing',
+            at: nowIso,
+            source: 'phonepe',
+            ...(stockDeducted ? {} : { note: 'paid_insufficient_stock_manual_review' }),
+          }],
+          statusTimestamps: { [stockDeducted ? 'paid' : 'processing']: nowIso },
+        });
+      } catch (orderErr) {
+        if (stockDeducted) await rollbackReservedStock(resv.reserved);
+        await releaseOrderClaim(payment._id);
+        throw orderErr;
+      }
 
       payment.order = createdOrder._id;
-
-      // Deduct stock (idempotent via stockAdjustedAt guard)
-      try {
-        const db = mongoose.connection.db;
-        if (db) {
-          const { adjustStockForOrderOnce } = require('./simple-orders');
-          await adjustStockForOrderOnce(db, createdOrder._id, enrichedItems);
-        }
-      } catch (e) {
-        console.error('[VERIFY] Stock deduction error:', e);
-      }
     }
 
     // Mark order as paid (for both new and existing orders) — only from

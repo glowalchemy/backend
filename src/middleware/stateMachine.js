@@ -1,9 +1,13 @@
 // Payment status transitions (allowed)
 const PAYMENT_TRANSITIONS = {
-  pending: ['processing', 'completed', 'failed'],
-  processing: ['completed', 'failed'],
-  completed: ['refunded'],
+  pending: ['processing', 'under_review', 'completed', 'failed', 'expired', 'cancelled'],
+  processing: ['under_review', 'completed', 'failed', 'expired', 'cancelled'],
+  under_review: ['completed', 'failed', 'expired', 'cancelled'],
+  completed: ['partially_refunded', 'refunded'],
+  partially_refunded: ['partially_refunded', 'refunded'],
   failed: ['pending'],
+  expired: ['completed'], // late payment reconciliation only
+  cancelled: ['completed'], // late payment reconciliation only
   refunded: [], // terminal
 };
 
